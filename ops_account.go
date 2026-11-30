@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net/http"
@@ -211,8 +212,13 @@ func (t *opsTicker) runKeepalive(acct accountInfo) {
 		defer cancel()
 		refreshed, err := wbauth.Refresh(ctx, client, wbauth.RealmBase(realm), wbauth.RealmOrigin(realm), cred)
 		if err != nil {
-			if isSessionDead(err) {
-				deadSessions.note(acct.authIndex) // 连续 3 次 12153 → 禁用（B1/挂起#4）
+			var rejected *wbauth.RefreshRejectedError
+			if errors.As(err, &rejected) {
+				// RT 拒绝不单独证明未到期的 AT 失效；保留已有访问拒绝和未知到期的计次规则。
+				if isSessionDead(err) && (cred.ExpiresAt <= 0 || cred.ExpiresAt <= t.now().Unix() || deadSessions.count(acct.authIndex) > 0) {
+					deadSessions.note(acct.authIndex)
+				}
+				return wbauth.RefreshResult{}, &wbauth.RefreshRejectedError{HTTPStatus: rejected.HTTPStatus, Message: checkinErrorMask(err)}
 			}
 			return wbauth.RefreshResult{}, fmt.Errorf("%s", checkinErrorMask(err))
 		}

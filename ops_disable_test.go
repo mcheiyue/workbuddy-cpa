@@ -97,9 +97,11 @@ func TestRunCheckinSessionDeadDisablesAfterThree(t *testing.T) {
 	}
 }
 
-// TestRunKeepaliveSessionDeadDisablesAfterThree 保活（refresh）12153×3 → 禁用；失败不写回。
-func TestRunKeepaliveSessionDeadDisablesAfterThree(t *testing.T) {
+// TestRunKeepaliveExpiredSessionDeadDisablesAfterThree 已过期凭据保活 12153×3 → 禁用；失败不写回。
+func TestRunKeepaliveExpiredSessionDeadDisablesAfterThree(t *testing.T) {
 	swapDeadCounter(t)
+	cred := wbauth.Credential{AccessToken: "at", RefreshToken: "rt", UID: "u2", ExpiresAt: 1}
+	stored := cred.AuthData("dn2.json").StorageJSON
 	var savedNames []string
 	ticker := &opsTicker{
 		now:        time.Now,
@@ -107,7 +109,7 @@ func TestRunKeepaliveSessionDeadDisablesAfterThree(t *testing.T) {
 		callHostFn: func(method string, payload any) (json.RawMessage, error) {
 			switch method {
 			case pluginabi.MethodHostAuthGet:
-				return json.Marshal(pluginapi.HostAuthGetResponse{AuthIndex: "dn2", JSON: controlTestCredential()})
+				return json.Marshal(pluginapi.HostAuthGetResponse{AuthIndex: "dn2", JSON: stored})
 			case pluginabi.MethodHostAuthSave:
 				savedNames = append(savedNames, "unexpected-save")
 				return nil, errUnexpectedMethod
