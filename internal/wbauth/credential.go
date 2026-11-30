@@ -79,18 +79,33 @@ func (c *Credential) marshalStorage() []byte {
 // 所以提前量只能由插件给出。
 const refreshLead = 5 * time.Minute
 
+var unknownExpiryRefreshTime = time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC)
+
 // refreshAfterFor 把过期时刻前移 refreshLead，且不早于当前时刻。
 // ExpiresAt 缺省（0）时返回远未来，避免宿主立即无限重刷。
 // 夹到 now 是为了避免已过期凭证算出「过去很久」的刷新点，那会让宿主立刻重刷并反复失败。
 func refreshAfterFor(expiresAt int64) time.Time {
 	if expiresAt <= 0 {
-		return time.Unix(1<<62, 0)
+		return unknownExpiryRefreshTime
 	}
 	next := time.Unix(expiresAt, 0).Add(-refreshLead)
 	if now := time.Now(); next.Before(now) {
 		return now
 	}
 	return next
+}
+
+// authMetadata 是宿主读取 token/过期时间的唯一来源（宿主只把 Metadata 投影进 core Auth）。
+// 只投影 snake_case 单份；expires_at 仅在已知时写入——写 0 会被宿主解析成零值并判 token 不可用。
+func (c *Credential) authMetadata() map[string]any {
+	md := map[string]any{"access_token": c.AccessToken}
+	if c.RefreshToken != "" {
+		md["refresh_token"] = c.RefreshToken
+	}
+	if c.ExpiresAt > 0 {
+		md["expires_at"] = c.ExpiresAt
+	}
+	return md
 }
 
 func (c *Credential) AuthData(fileName string) pluginapi.AuthData {
@@ -109,6 +124,7 @@ func (c *Credential) AuthData(fileName string) pluginapi.AuthData {
 		FileName:         fileName,
 		Label:            label,
 		StorageJSON:      c.marshalStorage(),
+		Metadata:         c.authMetadata(),
 		Attributes:       map[string]string{"realm": realm},
 		NextRefreshAfter: refreshAfterFor(c.ExpiresAt),
 	}

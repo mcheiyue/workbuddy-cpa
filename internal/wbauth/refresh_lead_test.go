@@ -1,6 +1,7 @@
 package wbauth
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -44,5 +45,8 @@ func TestAuthDataZeroExpiryStaysFarFuture(t *testing.T) {
 	data := cred.AuthData("")
 	if data.NextRefreshAfter.Before(time.Now()) {
 		t.Errorf("NextRefreshAfter=%v, want far future for zero expiry", data.NextRefreshAfter)
+	}
+	if _, err := json.Marshal(data); err != nil {
+		t.Fatalf("AuthData with zero expiry must round-trip through JSON: %v", err)
 	}
 }
