@@ -3,6 +3,7 @@ package wbauth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -24,9 +25,16 @@ func Refresh(ctx context.Context, client *http.Client, baseURL, origin string, c
 	}
 	h := refreshHeaders(origin, cred)
 
-	data, err := doJSON(ctx, client, http.MethodPost,
+	env, err := doJSONRaw(ctx, client, http.MethodPost,
 		baseURL+"/v2/plugin/auth/token/refresh", h, nil)
 	if err != nil {
+		return RefreshResult{}, sanitizeError(refreshFailure(err), cred)
+	}
+	if env.Code != 0 {
+		err = fmt.Errorf("code=%d msg=%s", env.Code, env.Msg)
+		if env.Code == refreshTokenInvalidCode {
+			err = &RefreshRejectedError{HTTPStatus: http.StatusUnauthorized, Message: err.Error()}
+		}
 		return RefreshResult{}, sanitizeError(err, cred)
 	}
 	var tok struct {
@@ -35,7 +43,7 @@ func Refresh(ctx context.Context, client *http.Client, baseURL, origin string, c
 		ExpiresIn    int64  `json:"expiresIn"`
 		Domain       string `json:"domain"`
 	}
-	if err := json.Unmarshal(data, &tok); err != nil || tok.AccessToken == "" {
+	if err := json.Unmarshal(env.Data, &tok); err != nil || tok.AccessToken == "" {
 		return RefreshResult{}, fmt.Errorf("refresh_failed: no accessToken in response — re-login required")
 	}
 
@@ -54,7 +62,7 @@ func Refresh(ctx context.Context, client *http.Client, baseURL, origin string, c
 
 	return RefreshResult{
 		Credential:       newCred,
-		NextRefreshAfter: time.Unix(newCred.ExpiresAt, 0),
+		NextRefreshAfter: refreshAfterFor(newCred.ExpiresAt),
 	}, nil
 }
 
@@ -77,7 +85,17 @@ func refreshHeaders(origin string, cred Credential) http.Header {
 	return h
 }
 
+// refreshFailure 仅把上游 HTTP 401 升级为类型化拒绝，其余失败原样返回（可重试）。
+func refreshFailure(err error) error {
+	var upstream *upstreamHTTPError
+	if errors.As(err, &upstream) && upstream.status == http.StatusUnauthorized {
+		return &RefreshRejectedError{HTTPStatus: http.StatusUnauthorized, Message: err.Error()}
+	}
+	return err
+}
+
 // sanitizeError 从错误文本中移除 token 类敏感值，防止泄露到日志/envelope。
+// 脱敏在截断之前完成，类型化拒绝经脱敏后仍是 RefreshRejectedError。
 func sanitizeError(err error, cred Credential) error {
 	if err == nil {
 		return nil
@@ -87,6 +105,10 @@ func sanitizeError(err error, cred Credential) error {
 		if secret != "" && len(secret) > 4 {
 			msg = strings.ReplaceAll(msg, secret, "***")
 		}
+	}
+	var rejected *RefreshRejectedError
+	if errors.As(err, &rejected) {
+		return &RefreshRejectedError{HTTPStatus: rejected.HTTPStatus, Message: msg}
 	}
 	return fmt.Errorf("%s", msg)
 }

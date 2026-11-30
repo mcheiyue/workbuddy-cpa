@@ -52,7 +52,7 @@ func doJSONRaw(ctx context.Context, client *http.Client, method, url string, hea
 		return apiEnvelope{}, fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode >= 400 {
-		return apiEnvelope{}, fmt.Errorf("http_error: upstream %d", resp.StatusCode)
+		return apiEnvelope{}, &upstreamHTTPError{status: resp.StatusCode}
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
