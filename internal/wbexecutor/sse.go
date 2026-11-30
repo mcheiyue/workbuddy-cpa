@@ -56,6 +56,7 @@ type aggregateMessage struct {
 	Content          string              `json:"content"`
 	ReasoningContent string              `json:"reasoning_content,omitempty"`
 	ToolCalls        []aggregateToolCall `json:"tool_calls,omitempty"`
+	ExtraFields      map[string]any      `json:"extra_fields,omitempty"`
 }
 
 type aggregateToolCall struct {
@@ -84,6 +85,7 @@ func Aggregate(r io.Reader) ([]byte, error) {
 		sawDone      bool
 		toolCalls    = map[int]*aggregateToolCall{}
 		toolOrder    []int
+		extraFields  map[string]any
 	)
 	for {
 		line, err := br.ReadString('\n')
@@ -144,6 +146,7 @@ func Aggregate(r io.Reader) ([]byte, error) {
 			if rc, ok := delta["reasoning_content"].(string); ok && rc != "" {
 				reasoning.WriteString(rc)
 			}
+			extraFields = mergeExtraFields(extraFields, delta["extra_fields"])
 			tcs, ok := delta["tool_calls"].([]any)
 			if !ok {
 				continue
@@ -190,6 +193,9 @@ func Aggregate(r io.Reader) ([]byte, error) {
 	if reasoning.Len() > 0 {
 		msg.ReasoningContent = reasoning.String()
 	}
+	if len(extraFields) > 0 {
+		msg.ExtraFields = extraFields
+	}
 	if len(toolOrder) > 0 {
 		sort.Ints(toolOrder)
 		calls := make([]aggregateToolCall, 0, len(toolOrder))
@@ -216,4 +222,34 @@ func Aggregate(r io.Reader) ([]byte, error) {
 		Usage: usage,
 	}
 	return json.Marshal(result)
+}
+
+// mergeExtraFields 按 WorkBuddy 客户端语义合并逐帧 delta.extra_fields：
+// 记录（对象）属性一层合并，其余后者覆盖前者；null / 非对象 / 空对象 incoming
+// 不清空已有数据。字段原样透传（含 reasoning_detail 与 _meta），不做内容解释。
+func mergeExtraFields(dst map[string]any, src any) map[string]any {
+	in, ok := src.(map[string]any)
+	if !ok || len(in) == 0 {
+		return dst
+	}
+	if dst == nil {
+		dst = make(map[string]any, len(in))
+	}
+	for k, v := range in {
+		cur, curIsMap := dst[k].(map[string]any)
+		next, nextIsMap := v.(map[string]any)
+		if curIsMap && nextIsMap {
+			merged := make(map[string]any, len(cur)+len(next))
+			for ck, cv := range cur {
+				merged[ck] = cv
+			}
+			for nk, nv := range next {
+				merged[nk] = nv
+			}
+			dst[k] = merged
+			continue
+		}
+		dst[k] = v
+	}
+	return dst
 }
