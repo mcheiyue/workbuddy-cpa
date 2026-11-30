@@ -10,7 +10,13 @@ import (
 
 // authOwnedKeys 是插件 storageJSON 自有的顶层键：写回时以新载荷为准，
 // 绝不从旧文件回填（防止把已轮换的 device_token 等复活）。
-var authOwnedKeys = map[string]bool{"type": true, "auth": true, "account": true, "device_token": true}
+// 宿主会把投影 Metadata（token/过期）持久化到文件顶层，这些键同样必须自有，
+// 否则轮换后旧 token 会被回填，形成与嵌套 auth 漂移的副本。
+var authOwnedKeys = map[string]bool{
+	"type": true, "auth": true, "account": true, "device_token": true,
+	"access_token": true, "refresh_token": true, "expires_at": true,
+	"accessToken": true, "refreshToken": true, "expiresAt": true,
+}
 
 // mergeForeignAuthMetadata 把旧物理文件中非自有的顶层键合并进新写回载荷。
 // 宿主 saveAuthFile 是裸写（os.WriteFile，零合并），storageJSON 只含自有键——

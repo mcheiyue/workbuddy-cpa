@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"strings"
 
 	"github.com/mcheiyue/workbuddy-cpa/internal/wbauth"
@@ -30,6 +32,10 @@ func handleAuthMethod(method string, raw []byte) ([]byte, error) {
 		result, err = handleAuthRefresh(ctx, raw)
 	}
 	if err != nil {
+		var rejected *wbauth.RefreshRejectedError
+		if errors.As(err, &rejected) {
+			return errorEnvelopeStatus("refresh_token_invalidated", err.Error(), http.StatusUnauthorized), nil
+		}
 		return errorEnvelope("auth_error", err.Error()), nil
 	}
 	return okEnvelope(result)
@@ -76,7 +82,8 @@ func handleAuthParse(raw []byte) (pluginapi.AuthParseResponse, error) {
 	data := cred.AuthData(req.FileName)
 	data.StorageJSON = req.RawJSON
 	data.Disabled = state.Disabled
-	data.Metadata = map[string]any{"disabled": state.Disabled, "note": state.Note}
+	data.Metadata["disabled"] = state.Disabled
+	data.Metadata["note"] = state.Note
 	data.Attributes["note"] = state.Note
 	return pluginapi.AuthParseResponse{
 		Handled: true,
