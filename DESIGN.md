@@ -82,6 +82,17 @@ node uitest/ui.test.mjs
 
 上述结果由主会话直接复核文件并实跑得到。2026-11-27 统一独立发布审查已返回 APPROVE，确认编辑器生命周期、密钥代际、焦点交接和登录无障碍语义；报告保存在本机 `plugin-redesign-evidence/final-gate-review.md`。
 
+## 增量：页头与状态摘要精简（2026-12-01）
+
+只修正「重复标题/说明」与「主行暴露内部错误码」两类问题，不改请求、状态分类与动作。
+
+- 页头：删除 6 个与 h1/任务导航同名的 `eyebrow`；账号、额度与签到、记录删除与分区副标题重复的 `page-sub`；概览、模型、设置保留各自独有信息的一句话说明；任务时间线副标题补上「超出容量即清」，避免信息丢失。
+- 状态主行：账号徽标改中文事实（可用 / 受限 / 已禁用 / 连续失败 N 次）；禁用原因只映射后端已确立取值（`11140_account_restricted`、`12153 session dead`，见 `executor_restricted.go`、`ops_disable.go`），其余保持「原因未识别」，不推断封禁或过期。
+- 诊断披露：原始 `disabled_reason`、`12153` 连续计数、受限备注进每行「诊断详情」`<details class="status-detail">`，默认收起；概览「需要关注」同口径；编辑器详情新增「禁用原因」原始值。
+- 加载失败：`request()` 同时给出 `summary`（可读摘要）与 `error`（原始响应文本），`panelError` 主行显示摘要，原始文本进「错误详情」折叠区；重试按钮与 401 语义不变。
+
+验证（仓库根目录）：`node --check web/app.js`、`node --check uitest/ui.test.mjs`，以及 `PLAYWRIGHT_MODULE`/`CHROMIUM_PATH` 设置后的 `node uitest/ui.test.mjs` → 39/39 通过（新增 2 条：页头无重复行、状态摘要与原始码披露）。截图与源码哈希证据：`C:/Users/admin/AppData/Local/Temp/opencode/workbuddy-ui-details-20261201/`（`before/`、`after/`、`pairs/`、`report.md`）。
+
 ## 边界
 
 - 未对真实上游执行签到、权益领取、OAuth 登录或账号增删；全部写路径仅由 mock 验证。
