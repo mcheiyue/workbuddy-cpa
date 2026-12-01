@@ -42,9 +42,8 @@
   <section class="view" data-view-panel="overview" aria-labelledby="title-overview">
     <header class="page-head">
       <div>
-        <p class="eyebrow">工作区</p>
         <h1 id="title-overview">概览</h1>
-        <p class="page-sub overview-description">账号、签到与 Credits 的本地观测摘要；不是上游权威数据。</p>
+        <p class="page-sub overview-description">本地观测摘要；不是上游权威数据。</p>
       </div>
       <div class="head-actions">
         <button class="button" type="button" id="overviewRefresh">刷新概览</button>
@@ -58,7 +57,7 @@
     </div>
     <section class="section">
       <div class="section-head">
-        <div><h2>运行摘要</h2><p>账号、签到与流水聚合口径</p></div>
+        <div><h2>运行摘要</h2></div>
       </div>
       <div class="panel-body" id="statsBody" aria-live="polite">
         <div class="panel-state" data-state="idle">正在加载统计…</div>
@@ -87,9 +86,7 @@
   <section class="view" data-view-panel="accounts" hidden aria-labelledby="title-accounts">
     <header class="page-head">
       <div>
-        <p class="eyebrow">账号</p>
         <h1 id="title-accounts">账号</h1>
-        <p class="page-sub">集中查看登录状态、区域、签到与优先级；备注和优先级在独立编辑面板修改。</p>
       </div>
       <div class="head-actions">
         <button class="button" type="button" id="accountsRefresh">刷新账号</button>
@@ -130,9 +127,7 @@
   <section class="view" data-view-panel="quota" hidden aria-labelledby="title-quota">
     <header class="page-head">
       <div>
-        <p class="eyebrow">额度</p>
         <h1 id="title-quota">额度与签到</h1>
-        <p class="page-sub">按账号查询上游额度、执行签到并查看权益；查询与领取都由明确操作触发。</p>
       </div>
     </header>
 
@@ -187,7 +182,6 @@
   <section class="view" data-view-panel="models" hidden aria-labelledby="title-models">
     <header class="page-head">
       <div>
-        <p class="eyebrow">模型</p>
         <h1 id="title-models">模型目录</h1>
         <p class="page-sub">调用 ID 由内部 ID 生成（workbuddy/&lt;内部 ID&gt;）；同一内部 ID 合并全球与国内倍率。</p>
       </div>
@@ -215,9 +209,7 @@
   <section class="view" data-view-panel="records" hidden aria-labelledby="title-records">
     <header class="page-head">
       <div>
-        <p class="eyebrow">记录</p>
         <h1 id="title-records">记录</h1>
-        <p class="page-sub">进程内任务环、签到记录与 Credits 流水；重启或超出容量后会清空。</p>
       </div>
       <div class="head-actions">
         <button class="button" type="button" id="recordsRefresh">刷新记录</button>
@@ -226,7 +218,7 @@
 
     <section class="section">
       <div class="section-head">
-        <div><h2>任务时间线</h2><p>最近 200 条本地任务，重启即清</p></div>
+        <div><h2>任务时间线</h2><p>最近 200 条本地任务，重启或超出容量即清</p></div>
       </div>
       <div class="panel-body" id="tasksBody" aria-live="polite">
         <div class="panel-state" data-state="idle">正在加载任务…</div>
@@ -255,9 +247,8 @@
   <section class="view" data-view-panel="settings" hidden aria-labelledby="title-settings">
     <header class="page-head">
       <div>
-        <p class="eyebrow">设置</p>
         <h1 id="title-settings">设置</h1>
-        <p class="page-sub">管理密钥只保存在当前浏览器；主题与面板状态同样保存在本地。</p>
+        <p class="page-sub">凭据与主题只保存在当前浏览器。</p>
       </div>
     </header>
 

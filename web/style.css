@@ -147,7 +147,6 @@ main { width: min(100%, 1280px); margin: 0 auto; padding: 20px 24px 52px; }
 
 /* ---------- 页头 ---------- */
 .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; }
-.eyebrow { margin: 0 0 2px; color: var(--accent-ink); font-size: 12px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
 .page-head h1 { margin: 0 0 4px; font-size: clamp(24px, 2.2vw, 30px); font-weight: 700; line-height: 1.2; }
 .page-sub { margin: 0; max-width: 760px; color: var(--muted); font-size: 14px; }
 .head-actions { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -264,6 +263,13 @@ input[readonly].is-protected { background: var(--surface-2); color: var(--muted)
 .badge.warn { background: var(--warn-soft); color: var(--warn); }
 .badge.danger { background: var(--danger-soft); color: var(--danger); }
 .badge-note { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; }
+.status-detail { margin-top: 4px; color: var(--muted); font-size: 12px; }
+.status-detail > summary { width: fit-content; padding: 2px 0; cursor: pointer; color: var(--accent-ink); font-weight: 650; list-style: none; }
+.status-detail > summary::-webkit-details-marker { display: none; }
+.status-detail > summary::before { content: "▸ "; }
+.status-detail[open] > summary::before { content: "▾ "; }
+.status-detail > summary:hover { text-decoration: underline; }
+.status-detail > span { display: block; margin-top: 2px; overflow-wrap: anywhere; }
 .cell-note { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; font-weight: 400; }
 .cell-error { color: var(--danger); }
 .delta-up { color: var(--ok); font-weight: 700; }
@@ -410,6 +416,8 @@ input[readonly].is-protected { background: var(--surface-2); color: var(--muted)
   .account-row .cell::before {
     content: attr(data-label); flex: 0 0 70px; color: var(--muted); font-size: 13px; font-weight: 650;
   }
+  .account-row .cell .status-detail { flex: 1 1 100%; margin-left: 80px; }
+  .status-detail > summary { display: flex; align-items: center; min-height: var(--control-touch); }
   .account-row .cell[data-label="上次签到"] { display: flex; }
   .row-action .button { width: 100%; }
   .data-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

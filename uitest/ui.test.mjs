@@ -491,6 +491,17 @@ test('layout: 768px 宿主覆盖层宽度仍无溢出', async page => {
   assert(overflow <= 1, '768px 出现页面级横向溢出: ' + overflow);
 });
 
+test('layout: 页头不再重复标题与说明，每个视图只有一个 h1', async page => {
+  assert(await page.locator('.eyebrow').count() === 0, '页头不应保留重复的 eyebrow 标题');
+  for (const view of ['overview', 'accounts', 'quota', 'models', 'records', 'settings']) {
+    await page.locator('#tasknav [data-view="' + view + '"]').click();
+    const panel = page.locator('[data-view-panel="' + view + '"]');
+    assert(await panel.locator('h1').count() === 1, '视图 ' + view + ' 应只有一个 h1');
+    const lines = (await panel.locator('.page-head').innerText()).split('\n').map((line) => line.trim()).filter(Boolean);
+    assert(new Set(lines).size === lines.length, '视图 ' + view + ' 页头出现重复标题/说明: ' + lines.join(' | '));
+  }
+});
+
 test('accounts: 列表语义、备注优先、global 签到占位、禁用状态', async (page) => {
   await page.locator('#tasknav [data-view="accounts"]').click();
   await must(page, '#accountsList .account-row');
@@ -501,6 +512,44 @@ test('accounts: 列表语义、备注优先、global 签到占位、禁用状态
   assert(first.includes('8041'), '应显示 UID 尾号');
   assert((await textOf(page, '[data-account="p2"] [data-label="上次签到"]')).includes('—'), 'global 账号上次签到应为 —');
   assert((await textOf(page, '[data-account="p3"]')).includes('已禁用'), '受限账号应显示已禁用');
+});
+
+test('accounts: 状态摘要中文可读，原始错误码保留在可展开详情', async (page) => {
+  await page.locator('#tasknav [data-view="accounts"]').click();
+  await must(page, '#accountsList .account-row');
+  assert(await page.locator('[data-account="p1"] .status-detail').count() === 0, '可正常调用的账号不应出现诊断详情');
+
+  const dead = page.locator('[data-account="p2"] [data-label="状态"]');
+  assert((await dead.locator('.badge').textContent()).includes('连续失败 2 次'), '连续失败应以中文次数显示: ' + await dead.locator('.badge').textContent());
+  const deadDetail = dead.locator('.status-detail');
+  assert((await deadDetail.textContent()).includes('12153'), '详情文本应保留 12153 原始计数');
+  assert(await deadDetail.evaluate((el) => el.open) === false, '诊断详情应默认收起，不占主行');
+  await deadDetail.locator('summary').click();
+  assert(await deadDetail.evaluate((el) => el.open) === true, '诊断详情应可展开');
+
+  const disabled = page.locator('[data-account="p3"] [data-label="状态"]');
+  const disabledNote = await disabled.locator('.badge-note').textContent();
+  assert((await disabled.locator('.badge').textContent()).includes('已禁用'), '禁用账号应显示已禁用');
+  assert(disabledNote.includes('上游判定账号异常行为'), '禁用原因应为中文事实: ' + disabledNote);
+  assert(!disabledNote.includes('11140'), '主行说明不应包含原始码: ' + disabledNote);
+  assert((await disabled.locator('.status-detail').textContent()).includes('11140_account_restricted'), '原始禁用原因应保留在详情');
+
+  mock.accounts.push(
+    { auth_index: 'u1', nickname: 'weird@example.com', note: '新原因账号', uid_tail: '3311', realm: 'cn', expires_at: '', last_checkin: '', priority: 0, file: 'workbuddy-u1.json', disabled: true, disabled_reason: '99999_unmapped_state' },
+    { auth_index: 'u2', nickname: 'silent', note: '未给原因账号', uid_tail: '4422', realm: 'global', expires_at: '', last_checkin: '', priority: 0, file: 'workbuddy-u2.json', disabled: true }
+  );
+  await page.locator('#accountsRefresh').click();
+  await page.waitForFunction(() => document.querySelectorAll('#accountsList .account-row').length === 5);
+  assert((await page.locator('[data-account="u1"] .badge-note').textContent()).includes('原因未识别'), '未映射的禁用原因应保持未知');
+  assert((await page.locator('[data-account="u1"] .status-detail').textContent()).includes('99999_unmapped_state'), '未映射的原始原因仍应保留');
+  assert((await page.locator('[data-account="u2"] .status-detail').textContent()).includes('未提供'), '未回传原因应明确为未提供');
+
+  mock.failAccounts = true;
+  await page.locator('#accountsRefresh').click();
+  await page.waitForFunction(() => (document.querySelector('#accountsState')?.textContent || '').includes('加载失败'));
+  const failure = page.locator('#accountsState .panel-state');
+  assert((await failure.textContent()).includes('服务返回错误（HTTP 502）'), '加载失败应给出可读摘要');
+  assert((await failure.locator('.status-detail').textContent()).includes('accounts unavailable'), '原始错误信息应保留在详情');
 });
 
 test('account editor: 取消不写入、保存双字段、部分失败可解释', async (page) => {

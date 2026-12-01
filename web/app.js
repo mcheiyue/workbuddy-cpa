@@ -101,9 +101,13 @@
     panel(el, 'empty', '<div class="panel-state" data-state="empty"><strong>' + esc(title) + '</strong><span>' + esc(detail || '') + '</span></div>');
   }
 
-  function panelError(el, message, retry) {
+  function panelError(el, failure, retry) {
+    // failure 可以是 request() 的响应对象（摘要 + 原始详情），也可以是调用方自带的整句提示。
+    var summary = typeof failure === 'string' ? failure : (failure.summary || '服务返回错误');
+    var detail = typeof failure === 'string' ? '' : (failure.error && failure.error !== summary ? failure.error : '');
     var action = retry ? '<button class="button small" type="button" data-retry="' + esc(retry) + '">重试</button>' : '';
-    panel(el, 'error', '<div class="panel-state" data-state="error" role="alert"><strong>加载失败</strong><span>' + esc(message) + '</span>' + action + '</div>');
+    var raw = detail ? '<details class="status-detail"><summary>错误详情</summary><span>' + esc(detail) + '</span></details>' : '';
+    panel(el, 'error', '<div class="panel-state" data-state="error" role="alert"><strong>加载失败</strong><span>' + esc(summary) + '</span>' + raw + action + '</div>');
   }
 
   function errorBody(status, text) {
@@ -120,7 +124,7 @@
   }
 
   async function request(base, path, init) {
-    if (!state.key) return { ok: false, status: 0, error: '请先保存管理密钥' };
+    if (!state.key) return { ok: false, status: 0, error: '请先保存管理密钥', summary: '未保存管理密钥' };
     var key = state.key;
     var options = init || {};
     var headers = { Authorization: 'Bearer ' + key };
@@ -130,9 +134,9 @@
       var text = await response.text();
       if (response.status === 401) {
         if (key === state.key) { state.keyValid = false; updateKeyState(); }
-        return { ok: false, status: 401, error: '管理密钥无效或已过期' };
+        return { ok: false, status: 401, error: '管理密钥无效或已过期', summary: '管理密钥无效或已过期' };
       }
-      if (!response.ok) return { ok: false, status: response.status, error: errorBody(response.status, text) };
+      if (!response.ok) return { ok: false, status: response.status, error: errorBody(response.status, text), summary: '服务返回错误（HTTP ' + response.status + '）' };
       if (key === state.key) { state.keyValid = true; updateKeyState(); }
       var data = {};
       if (text) {
@@ -140,7 +144,7 @@
       }
       return { ok: true, status: response.status, data: data };
     } catch (e) {
-      return { ok: false, status: 0, error: '网络错误: ' + e.message };
+      return { ok: false, status: 0, error: '网络错误: ' + e.message, summary: '网络请求失败' };
     }
   }
 
@@ -211,14 +215,37 @@
     return parts.join(' · ');
   }
 
+  // 只映射后端源码已确立的取值（executor_restricted.go 11140、ops_disable.go 12153）；
+  // 其余原因保持未知，不推断封禁或过期。
+  var STATUS_REASONS = {
+    '11140_account_restricted': '上游判定账号异常行为，已停止调用',
+    '12153 session dead': '连续会话失效，已自动停用'
+  };
+
+  function statusReasonText(reason) {
+    return STATUS_REASONS[reason] || '';
+  }
+
   function accountStatus(account) {
-    if (account.disabled) {
-      var reason = account.disabled_reason ? '<small class="badge-note">' + esc(account.disabled_reason) + '</small>' : '';
-      return '<span class="badge danger">已禁用</span>' + reason;
-    }
+    if (account.disabled) return '<span class="badge danger">已禁用</span>';
     if (noteProtected(account)) return '<span class="badge warn">受限</span>';
-    if (account.dead_count) return '<span class="badge warn" title="连续 12153 失败计数">12153×' + esc(account.dead_count) + '</span>';
+    if (account.dead_count) return '<span class="badge warn">连续失败 ' + esc(account.dead_count) + ' 次</span>';
     return '<span class="badge ok">可用</span>';
+  }
+
+  function statusNote(account) {
+    if (account.disabled) return '<small class="badge-note">' + esc(statusReasonText(account.disabled_reason) || '原因未识别') + '</small>';
+    if (noteProtected(account)) return '<small class="badge-note">上游限制账号异常行为</small>';
+    return '';
+  }
+
+  function statusDetail(account) {
+    var raw = [];
+    if (account.disabled) raw.push('禁用原因：' + (account.disabled_reason || '未提供'));
+    if (account.dead_count) raw.push('12153 会话失效连续计数：' + account.dead_count + '（达到 3 次自动停用）');
+    if (!account.disabled && noteProtected(account) && account.note) raw.push('受限备注：' + account.note);
+    if (!raw.length) return '';
+    return '<details class="status-detail"><summary>诊断详情</summary><span>' + esc(raw.join('；')) + '</span></details>';
   }
 
   function accountRow(account) {
@@ -228,7 +255,7 @@
         '<span class="avatar" aria-hidden="true">' + esc(initials(account)) + '</span>' +
         '<div class="identity-copy"><strong>' + esc(displayName(account)) + '</strong><small>' + esc(accountMeta(account)) + '</small></div>' +
       '</div>' +
-      '<div class="cell" data-label="状态">' + accountStatus(account) + '</div>' +
+      '<div class="cell" data-label="状态">' + accountStatus(account) + statusNote(account) + statusDetail(account) + '</div>' +
       '<div class="cell" data-label="上次签到">' + esc(last) + '</div>' +
       '<div class="row-action"><button class="button small" type="button" data-edit="' + esc(account.auth_index) + '">编辑</button></div>' +
       '</article>';
@@ -285,7 +312,7 @@
     var response = await api('/accounts');
     if (seq !== state.seq.accounts || epoch !== state.epoch) return;
     if (!response.ok) {
-      panelError(host, response.error, 'accounts');
+      panelError(host, response, 'accounts');
       return;
     }
     state.accounts = (response.data && response.data.accounts) || [];
@@ -334,6 +361,7 @@
       ['过期时间', account.expires_at || '—'],
       ['上次签到', account.realm === 'global' ? '—' : (account.last_checkin || '—')]
     ];
+    if (account.disabled) details.push(['禁用原因', account.disabled_reason || '未提供']);
     $('editDetails').innerHTML = details.map(function (entry) {
       return '<div><dt>' + esc(entry[0]) + '</dt><dd>' + esc(entry[1]) + '</dd></div>';
     }).join('');
@@ -543,7 +571,7 @@
     if (!state.models.length) panelLoading(host, '正在加载模型…');
     var response = await api('/models');
     if (seq !== state.seq.models || epoch !== state.epoch) return;
-    if (!response.ok) { panelError(host, response.error, 'models'); return; }
+    if (!response.ok) { panelError(host, response, 'models'); return; }
     state.models = (response.data && response.data.models) || [];
     renderModels();
   }
@@ -614,7 +642,7 @@
     try {
       var response = await api('/quota', { auth_index: index });
       if (seq !== state.seq.quota || epoch !== state.epoch || select.value !== index) return;
-      if (!response.ok) { panelError(host, response.error, 'quota'); return; }
+      if (!response.ok) { panelError(host, response, 'quota'); return; }
       if (response.data && response.data.error) { panelError(host, response.data.error, 'quota'); return; }
       panel(host, 'ready', renderQuotaDetail(response.data || {}));
       toast('配额已刷新', 'ok');
@@ -639,7 +667,7 @@
     try {
       var response = await api('/checkin', index ? { auth_index: index } : {});
       if (seq !== state.seq.checkin || epoch !== state.epoch) return;
-      if (!response.ok) { panelError(host, response.error, 'checkin'); return; }
+      if (!response.ok) { panelError(host, response, 'checkin'); return; }
       var results = (response.data && response.data.results) || [];
       if (!results.length) { panelEmpty(host, '没有可签到的账号', '国内版账号才支持签到。'); return; }
       var html = '<div class="table-wrap"><table class="data-table"><thead><tr><th>UID</th><th>状态</th><th>信息</th><th>余额</th></tr></thead><tbody>';
@@ -693,7 +721,7 @@
     panelLoading(host, '正在查询权益…');
     var response = await api('/benefits', index ? { auth_index: index } : {});
     if (seq !== state.seq.benefit || epoch !== state.epoch) return;
-    if (!response.ok) { panelError(host, response.error, 'benefit'); return; }
+    if (!response.ok) { panelError(host, response, 'benefit'); return; }
     var rows = (response.data && response.data.benefits) || [];
     if (!rows.length) { panelEmpty(host, '没有可查询的账号', '先添加账号再查询权益。'); return; }
     panel(host, 'ready', benefitRows(rows));
@@ -712,7 +740,7 @@
     try {
       var response = await api('/benefits/claim', index ? { auth_index: index } : {});
       if (seq !== state.seq.benefit || epoch !== state.epoch) return;
-      if (!response.ok) { panelError(host, response.error, 'benefit'); return; }
+      if (!response.ok) { panelError(host, response, 'benefit'); return; }
       var results = (response.data && response.data.results) || [];
       if (!results.length) { panelEmpty(host, '没有可领取的权益', '只对窗口未过期且未领取的权益发起领取。'); return; }
       var html = '<div class="table-wrap"><table class="data-table"><thead><tr><th>UID 尾号</th><th>区域</th><th>权益</th><th>状态</th><th>信息</th></tr></thead><tbody>';
@@ -737,7 +765,7 @@
     if (!host.textContent || host.querySelector('[data-state="idle"]')) panelLoading(host, '正在加载任务…');
     var response = await api('/tasks');
     if (seq !== state.seq.tasks || epoch !== state.epoch) return;
-    if (!response.ok) { panelError(host, response.error, 'tasks'); return; }
+    if (!response.ok) { panelError(host, response, 'tasks'); return; }
     var rows = (response.data && response.data.tasks) || [];
     if (!rows.length) { panelEmpty(host, '暂无任务记录', '进程内任务环为空。'); return; }
     var html = '<div class="table-wrap"><table class="data-table"><thead><tr><th>时间</th><th>任务</th><th>账号</th><th>状态</th><th>信息</th></tr></thead><tbody>';
@@ -757,7 +785,7 @@
     if (!host.textContent || host.querySelector('[data-state="idle"]')) panelLoading(host, '正在加载签到记录…');
     var response = await api('/last-checkin');
     if (seq !== state.seq.lastCheckin || epoch !== state.epoch) return;
-    if (!response.ok) { panelError(host, response.error, 'last-checkin'); return; }
+    if (!response.ok) { panelError(host, response, 'last-checkin'); return; }
     var rows = (response.data && response.data.last_checkins) || [];
     if (!rows.length) { panelEmpty(host, '暂无签到记录', '本地观测为空。'); return; }
     var html = '<div class="table-wrap"><table class="data-table"><thead><tr><th>账号</th><th>时间</th><th>来源</th><th>状态</th></tr></thead><tbody>';
@@ -777,7 +805,7 @@
     var responses = await Promise.all([api('/credits-ledger'), api('/accounts')]);
     if (seq !== state.seq.ledger || epoch !== state.epoch) return;
     var ledger = responses[0];
-    if (!ledger.ok) { panelError(host, ledger.error, 'ledger'); return; }
+    if (!ledger.ok) { panelError(host, ledger, 'ledger'); return; }
     var accountMap = {};
     ((responses[1] && responses[1].data && responses[1].data.accounts) || []).forEach(function (account) {
       accountMap[account.auth_index] = account.uid_tail || account.nickname || account.auth_index;
@@ -835,7 +863,7 @@
     var responses = await Promise.all([api('/accounts'), api('/credits-ledger'), api('/last-checkin'), api('/streak', {})]);
     if (seq !== state.seq.overview || epoch !== state.epoch) return;
     var accountsResponse = responses[0];
-    if (!accountsResponse.ok) { panelError(host, accountsResponse.error, 'overview'); return; }
+    if (!accountsResponse.ok) { panelError(host, accountsResponse, 'overview'); return; }
     var accounts = (accountsResponse.data && accountsResponse.data.accounts) || [];
     var ledgerResponse = responses[1];
     var checkinResponse = responses[2];
@@ -886,7 +914,7 @@
 
     renderAttention(accounts);
     if (ledgerResponse.ok) renderOverviewLedger(entries);
-    else panelError($('overviewLedger'), ledgerResponse.error, 'overview');
+    else panelError($('overviewLedger'), ledgerResponse, 'overview');
   }
 
   function renderAttention(accounts) {
@@ -894,9 +922,10 @@
     var attention = accounts.filter(function (account) { return noteProtected(account) || account.dead_count; });
     if (!attention.length) { panelEmpty(host, '没有需要处理的账号', '当前没有被禁用、受限或连续失败的账号。'); return; }
     panel(host, 'ready', '<ul class="attention-list">' + attention.map(function (account) {
-      var tag = account.disabled ? '<span class="badge danger">已禁用</span>' : (noteProtected(account) ? '<span class="badge warn">受限</span>' : '<span class="badge warn">12153×' + esc(account.dead_count) + '</span>');
-      var reason = account.disabled_reason || (noteProtected(account) ? account.note : account.last_checkin) || '需要重新登录或检查网络';
-      return '<li><div><strong>' + esc(displayName(account)) + '</strong><small>' + esc(reason) + '</small></div>' + tag + '</li>';
+      var reason = account.disabled
+        ? (statusReasonText(account.disabled_reason) || '原因未识别')
+        : (noteProtected(account) ? '上游限制账号异常行为' : '连续失败达到 3 次会自动停用');
+      return '<li><div><strong>' + esc(displayName(account)) + '</strong><small>' + esc(reason) + '</small>' + statusDetail(account) + '</div>' + accountStatus(account) + '</li>';
     }).join('') + '</ul>');
   }
 
