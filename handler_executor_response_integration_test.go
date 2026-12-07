@@ -84,6 +84,9 @@ func TestExecutorExecuteStreamRPCClosesIncompleteSSEOnce(t *testing.T) {
 
 	var streamBody []byte
 	var streamOffset int
+	var streamOpenCount atomic.Int32
+	var streamReadErrorSent atomic.Bool
+	var emittedChunkCount atomic.Int32
 	var downstreamCloseCount atomic.Int32
 	var upstreamCloseCount atomic.Int32
 	var downstreamClosed sync.Once
@@ -96,6 +99,7 @@ func TestExecutorExecuteStreamRPCClosesIncompleteSSEOnce(t *testing.T) {
 	hostJSONCall = func(method string, payload any) (json.RawMessage, error) {
 		switch method {
 		case pluginabi.MethodHostStreamEmit:
+			emittedChunkCount.Add(1)
 			return json.Marshal(struct{}{})
 		case pluginabi.MethodHostStreamClose:
 			downstreamCloseCount.Add(1)
@@ -103,6 +107,7 @@ func TestExecutorExecuteStreamRPCClosesIncompleteSSEOnce(t *testing.T) {
 			downstreamClosed.Do(func() { close(downstreamFinished) })
 			return json.Marshal(struct{}{})
 		case pluginabi.MethodHostHTTPDoStream:
+			streamOpenCount.Add(1)
 			raw, err := mockHostHTTPDoRaw(pluginabi.MethodHostHTTPDo, payload, upstream)
 			if err != nil {
 				return nil, err
@@ -129,6 +134,9 @@ func TestExecutorExecuteStreamRPCClosesIncompleteSSEOnce(t *testing.T) {
 				payload := append([]byte(nil), streamBody[streamOffset:end]...)
 				streamOffset = end
 				return json.Marshal(map[string]any{"payload": payload})
+			}
+			if streamReadErrorSent.CompareAndSwap(false, true) {
+				return json.Marshal(map[string]any{"error": "upstream read failed after partial output"})
 			}
 			return json.Marshal(map[string]any{"done": true})
 		case pluginabi.MethodHostHTTPStreamClose:
@@ -168,6 +176,12 @@ func TestExecutorExecuteStreamRPCClosesIncompleteSSEOnce(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("incomplete stream did not close upstream")
 	}
+	if got := streamOpenCount.Load(); got != 1 {
+		t.Fatalf("upstream stream opens=%d, want 1 after partial output failure", got)
+	}
+	if got := emittedChunkCount.Load(); got != 1 {
+		t.Fatalf("emitted chunks=%d, want 1 partial chunk", got)
+	}
 	if got := downstreamCloseCount.Load(); got != 1 {
 		t.Fatalf("downstream close calls=%d, want 1", got)
 	}
@@ -181,14 +195,14 @@ func TestExecutorExecuteStreamRPCClosesIncompleteSSEOnce(t *testing.T) {
 	if err := json.Unmarshal(downstreamClosePayload, &closeRequest); err != nil {
 		t.Fatal(err)
 	}
-	if closeRequest.Error != "upstream stream_truncated (http 502): stream ended without terminal event" {
+	if closeRequest.Error != "upstream transport (http 502): stream read error" {
 		t.Fatalf("close error=%q, want structured stream failure", closeRequest.Error)
 	}
 	if closeRequest.ErrorDetail == nil {
 		t.Fatal("close error detail is missing")
 	}
-	if closeRequest.ErrorDetail.Code != pluginabi.ErrorCodeStreamTruncated {
-		t.Fatalf("close error code=%q, want %q", closeRequest.ErrorDetail.Code, pluginabi.ErrorCodeStreamTruncated)
+	if closeRequest.ErrorDetail.Code != "transport" {
+		t.Fatalf("close error code=%q, want transport", closeRequest.ErrorDetail.Code)
 	}
 	if closeRequest.ErrorDetail.Message != closeRequest.Error {
 		t.Fatalf("close error detail message=%q, want close error", closeRequest.ErrorDetail.Message)
@@ -248,5 +262,94 @@ func TestExecutorExecuteRPCRejectsIncompleteSSE(t *testing.T) {
 	}
 	if got := authSaveCalls.Load(); got != 0 {
 		t.Fatalf("auth save calls=%d, want 0", got)
+	}
+}
+
+func TestExecutorExecuteRPCPreservesImageContentArraysAtHTTPBoundary(t *testing.T) {
+	defaultRegistry.Store("auth-u-image-arrays", map[string]string{
+		"workbuddy/image-model": "image-model",
+	})
+
+	var received map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+			t.Fatalf("decode upstream request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"image-1","model":"image-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer upstream.Close()
+
+	oldCall := hostJSONCall
+	t.Cleanup(func() { hostJSONCall = oldCall })
+	hostJSONCall = func(method string, payload any) (json.RawMessage, error) {
+		return mockHostHTTPDo(method, payload, upstream)
+	}
+
+	payload := []byte(`{"model":"workbuddy/image-model","messages":[
+		{"role":"system","content":"describe images"},
+		{"role":"user","content":[
+			{"type":"text","text":"first"},
+			{"type":"image_url","image_url":{"url":"https://example.test/image.png"}},
+			{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}
+		]}],"stream":false}`)
+	rawReq, err := json.Marshal(executorRequestHelper(
+		"workbuddy", "auth-u-image-arrays", "workbuddy/image-model",
+		[]byte(`{"auth":{"accessToken":"test-token","domain":"www.codebuddy.cn","realm":"cn"},"account":{"uid":"u-image-arrays"}}`),
+		payload, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := handleMethod(pluginabi.MethodExecutorExecute, rawReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env pluginabi.Envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatal(err)
+	}
+	if !env.OK {
+		t.Fatalf("image payload request must succeed, envelope: %s", raw)
+	}
+
+	messages, ok := received["messages"].([]any)
+	if !ok || len(messages) != 2 {
+		t.Fatalf("upstream messages=%#v, want system and image user messages", received["messages"])
+	}
+	userMessage, ok := messages[1].(map[string]any)
+	if !ok {
+		t.Fatalf("upstream user message=%#v", messages[1])
+	}
+	content, ok := userMessage["content"].([]any)
+	if !ok || len(content) != 3 {
+		t.Fatalf("upstream user content=%#v, want three content parts", userMessage["content"])
+	}
+	wantURLs := []string{"https://example.test/image.png", "data:image/png;base64,AAAA"}
+	gotURLs := make([]string, 0, len(wantURLs))
+	for i, partValue := range content {
+		part, ok := partValue.(map[string]any)
+		if !ok {
+			t.Fatalf("content[%d]=%#v, want object", i, partValue)
+		}
+		if part["type"] == "image_url" {
+			image, ok := part["image_url"].(map[string]any)
+			if !ok {
+				t.Fatalf("content[%d].image_url=%#v, want object", i, part["image_url"])
+			}
+			url, ok := image["url"].(string)
+			if !ok {
+				t.Fatalf("content[%d].image_url.url=%#v, want string", i, image["url"])
+			}
+			gotURLs = append(gotURLs, url)
+		}
+	}
+	if len(gotURLs) != len(wantURLs) {
+		t.Fatalf("image URLs=%v, want %v", gotURLs, wantURLs)
+	}
+	for i, want := range wantURLs {
+		if gotURLs[i] != want {
+			t.Fatalf("image URL[%d]=%q, want %q", i, gotURLs[i], want)
+		}
 	}
 }
