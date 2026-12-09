@@ -100,6 +100,103 @@ func TestExecute_NonStream(t *testing.T) {
 	}
 }
 
+func TestExecute_DoerKeepsSSEAggregationCompatibility(t *testing.T) {
+	cfg := wbexecutor.Config{Doer: sseDoer(`{"id":"sse-1","choices":[{"delta":{"content":"ok"}}]}`)}
+	result, execErr := wbexecutor.Execute(context.Background(), cfg, dummyReq("public-sse"))
+	if execErr != nil {
+		t.Fatal(execErr)
+	}
+	var completion struct {
+		ID      string `json:"id"`
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(result, &completion); err != nil {
+		t.Fatal(err)
+	}
+	if completion.ID != "sse-1" || len(completion.Choices) != 1 || completion.Choices[0].Message.Content != "ok" {
+		t.Fatalf("completion=%s, want aggregated SSE", result)
+	}
+}
+
+func TestExecute_StreamDoerKeepsDirectJSONCompatibility(t *testing.T) {
+	cfg := wbexecutor.Config{
+		StreamDoer: func(context.Context, string, string, http.Header, []byte) (wbexecutor.StreamHandle, error) {
+			return wbexecutor.StreamHandle{
+				StatusCode: 200,
+				Read: func() ([]byte, bool, error) {
+					return []byte("  {\"id\":\"json-1\",\"choices\":[]}"), true, nil
+				},
+				Close: func() {},
+			}, nil
+		},
+	}
+	result, execErr := wbexecutor.Execute(context.Background(), cfg, dummyReq("public-json"))
+	if execErr != nil {
+		t.Fatal(execErr)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(result, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if obj["id"] != "json-1" {
+		t.Fatalf("direct JSON=%s, want json-1", result)
+	}
+}
+
+func TestExecute_StreamDoerRejectsJSONArray(t *testing.T) {
+	cfg := wbexecutor.Config{
+		StreamDoer: func(context.Context, string, string, http.Header, []byte) (wbexecutor.StreamHandle, error) {
+			return wbexecutor.StreamHandle{
+				StatusCode: 200,
+				Read: func() ([]byte, bool, error) {
+					return []byte(" []"), true, nil
+				},
+				Close: func() {},
+			}, nil
+		},
+	}
+	if _, execErr := wbexecutor.Execute(context.Background(), cfg, dummyReq("json-array")); execErr == nil {
+		t.Fatal("JSON array must not be accepted as a model response")
+	}
+}
+
+func TestExecute_StreamDoerReadFailureIsError(t *testing.T) {
+	wantErr := errors.New("source failed")
+	cfg := wbexecutor.Config{
+		StreamDoer: func(context.Context, string, string, http.Header, []byte) (wbexecutor.StreamHandle, error) {
+			return wbexecutor.StreamHandle{
+				StatusCode: 200,
+				Read:       func() ([]byte, bool, error) { return nil, false, wantErr },
+				Close:      func() {},
+			}, nil
+		},
+	}
+	if _, execErr := wbexecutor.Execute(context.Background(), cfg, dummyReq("read-failure")); execErr == nil || execErr.Kind != wbexecutor.ErrTransport {
+		t.Fatalf("read failure=%v, want transport error", execErr)
+	}
+}
+
+func TestExecute_StreamDoerMissingDoneIsError(t *testing.T) {
+	cfg := wbexecutor.Config{
+		StreamDoer: func(context.Context, string, string, http.Header, []byte) (wbexecutor.StreamHandle, error) {
+			return wbexecutor.StreamHandle{
+				StatusCode: 200,
+				Read: func() ([]byte, bool, error) {
+					return []byte("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"), true, nil
+				},
+				Close: func() {},
+			}, nil
+		},
+	}
+	if _, execErr := wbexecutor.Execute(context.Background(), cfg, dummyReq("missing-done")); execErr == nil || execErr.Kind != wbexecutor.ErrStreamTruncated {
+		t.Fatalf("missing DONE=%v, want stream truncated", execErr)
+	}
+}
+
 func TestExecute_Upstream400(t *testing.T) {
 	cfg := wbexecutor.Config{Doer: errDoer(400, `{"code":11102}`)}
 	_, execErr := wbexecutor.Execute(context.Background(), cfg, dummyReq("m"))

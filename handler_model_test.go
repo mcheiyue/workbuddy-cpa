@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -117,9 +118,30 @@ func authModelRequestHelper(authProvider, authID string, storageJSON []byte) plu
 	}
 }
 
-// mockHostHTTPDo 通用 host HTTP mock：拦截 MethodHostHTTPDo，转发到 httptest upstream。
+type mockHostHTTPStream struct {
+	mu     sync.Mutex
+	body   []byte
+	offset int
+}
+
+var mockHostHTTPStreams = struct {
+	sync.Mutex
+	items map[string]*mockHostHTTPStream
+}{items: make(map[string]*mockHostHTTPStream)}
+
 func mockHostHTTPDo(method string, payload any, upstream *httptest.Server) (json.RawMessage, error) {
-	return mockHostHTTPDoRaw(method, payload, upstream)
+	switch method {
+	case pluginabi.MethodHostHTTPDo:
+		return mockHostHTTPDoRaw(method, payload, upstream)
+	case pluginabi.MethodHostHTTPDoStream:
+		return mockHostHTTPDoStream(method, payload, upstream)
+	case pluginabi.MethodHostHTTPStreamRead:
+		return mockHostHTTPStreamRead(method, payload)
+	case pluginabi.MethodHostHTTPStreamClose:
+		return mockHostHTTPStreamClose(method, payload)
+	default:
+		return nil, fmt.Errorf("unexpected method: %s", method)
+	}
 }
 
 func mockHostHTTPDoRaw(method string, payload any, upstream *httptest.Server) (json.RawMessage, error) {
@@ -138,7 +160,6 @@ func mockHostHTTPDoRaw(method string, payload any, upstream *httptest.Server) (j
 	if err := json.Unmarshal(p, &wrapper); err != nil {
 		return nil, fmt.Errorf("decode host request: %w", err)
 	}
-	// 将上游 URL 替换为 httptest 地址。
 	reqURL, err := url.Parse(wrapper.Request.URL)
 	if err != nil {
 		return nil, fmt.Errorf("parse URL: %w", err)
@@ -162,10 +183,97 @@ func mockHostHTTPDoRaw(method string, payload any, upstream *httptest.Server) (j
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 
-	result := hostHTTPResponse{
-		StatusCode: resp.StatusCode,
-		Headers:    resp.Header,
-		Body:       body,
-	}
+	result := hostHTTPResponse{StatusCode: resp.StatusCode, Headers: resp.Header, Body: body}
 	return json.Marshal(result)
+}
+
+func mockHostHTTPDoStream(method string, payload any, upstream *httptest.Server) (json.RawMessage, error) {
+	if method != pluginabi.MethodHostHTTPDoStream {
+		return nil, fmt.Errorf("unexpected method: %s", method)
+	}
+	p, _ := json.Marshal(payload)
+	var wrapper struct {
+		Request struct {
+			Method  string              `json:"Method"`
+			URL     string              `json:"URL"`
+			Headers map[string][]string `json:"Headers"`
+			Body    []byte              `json:"Body"`
+		} `json:"request"`
+	}
+	if err := json.Unmarshal(p, &wrapper); err != nil {
+		return nil, fmt.Errorf("decode host stream request: %w", err)
+	}
+	reqURL, err := url.Parse(wrapper.Request.URL)
+	if err != nil {
+		return nil, fmt.Errorf("parse stream URL: %w", err)
+	}
+	reqURL.Host = upstream.Listener.Addr().String()
+	reqURL.Scheme = "http"
+	httpReq, err := http.NewRequestWithContext(context.Background(), wrapper.Request.Method, reqURL.String(), bytes.NewReader(wrapper.Request.Body))
+	if err != nil {
+		return nil, fmt.Errorf("create stream request: %w", err)
+	}
+	for k, vs := range wrapper.Request.Headers {
+		for _, v := range vs {
+			httpReq.Header.Add(k, v)
+		}
+	}
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("stream upstream request: %w", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("read stream upstream: %w", err)
+	}
+	streamID := fmt.Sprintf("test-stream-%p", &body)
+	mockHostHTTPStreams.Lock()
+	mockHostHTTPStreams.items[streamID] = &mockHostHTTPStream{body: body}
+	mockHostHTTPStreams.Unlock()
+	return json.Marshal(hostHTTPStreamResponse{StatusCode: resp.StatusCode, Headers: resp.Header, StreamID: streamID})
+}
+
+func mockHostHTTPStreamRead(method string, payload any) (json.RawMessage, error) {
+	if method != pluginabi.MethodHostHTTPStreamRead {
+		return nil, fmt.Errorf("unexpected method: %s", method)
+	}
+	p, _ := json.Marshal(payload)
+	var request struct {
+		StreamID string `json:"stream_id"`
+	}
+	if err := json.Unmarshal(p, &request); err != nil {
+		return nil, fmt.Errorf("decode stream read request: %w", err)
+	}
+	mockHostHTTPStreams.Lock()
+	stream := mockHostHTTPStreams.items[request.StreamID]
+	mockHostHTTPStreams.Unlock()
+	if stream == nil {
+		return nil, fmt.Errorf("unknown stream: %s", request.StreamID)
+	}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	if stream.offset == len(stream.body) {
+		return json.Marshal(hostHTTPStreamChunk{Done: true})
+	}
+	payloadBytes := append([]byte(nil), stream.body[stream.offset:]...)
+	stream.offset = len(stream.body)
+	return json.Marshal(hostHTTPStreamChunk{Payload: payloadBytes})
+}
+
+func mockHostHTTPStreamClose(method string, payload any) (json.RawMessage, error) {
+	if method != pluginabi.MethodHostHTTPStreamClose {
+		return nil, fmt.Errorf("unexpected method: %s", method)
+	}
+	p, _ := json.Marshal(payload)
+	var request struct {
+		StreamID string `json:"stream_id"`
+	}
+	if err := json.Unmarshal(p, &request); err != nil {
+		return nil, fmt.Errorf("decode stream close request: %w", err)
+	}
+	mockHostHTTPStreams.Lock()
+	delete(mockHostHTTPStreams.items, request.StreamID)
+	mockHostHTTPStreams.Unlock()
+	return json.RawMessage(`{}`), nil
 }

@@ -2,6 +2,7 @@ package wbexecutor
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -67,6 +68,9 @@ func execute(ctx context.Context, cfg Config, req ExecuteRequest) ([]byte, *Exec
 // postWithBody 发一次非流式上游请求：HTTP 4xx/5xx 与 HTTP 200 内嵌业务错误都转成
 // *ExecError，成功时返回原始 200 body。
 func postWithBody(ctx context.Context, cfg Config, req ExecuteRequest, body []byte) ([]byte, *ExecError) {
+	if cfg.StreamDoer != nil {
+		return postWithStreamBody(ctx, cfg, req, body)
+	}
 	resp, execErr := doUpstream(ctx, cfg, req, body)
 	if execErr != nil {
 		return nil, execErr
@@ -82,11 +86,110 @@ func postWithBody(ctx context.Context, cfg Config, req ExecuteRequest, body []by
 			RetryAfterSec: retryAfterFor(string(raw), resp.Header.Get("Retry-After"), time.Now()),
 			Restricted:    isAccountRestricted(string(raw))}
 	}
-	// 上游可能在 HTTP 200 内嵌业务错误。
-	if bizErr := checkBusinessError(raw, resp.Header.Get("Retry-After")); bizErr != nil {
-		return nil, bizErr
+	return decodeBufferedOrSSEBody(raw, resp.Header.Get("Retry-After"))
+}
+
+func postWithStreamBody(ctx context.Context, cfg Config, req ExecuteRequest, body []byte) ([]byte, *ExecError) {
+	httpReq, reqErr := buildUpstreamRequest(ctx, req, body)
+	if reqErr != nil {
+		return nil, reqErr
 	}
-	return raw, nil
+	handle, doErr := cfg.StreamDoer(ctx, httpReq.Method, httpReq.URL.String(), httpReq.Header.Clone(), body)
+	if doErr != nil {
+		if errors.Is(doErr, context.Canceled) {
+			return nil, &ExecError{Kind: ErrClient, Status: 499, Msg: "request canceled"}
+		}
+		return nil, &ExecError{Kind: ErrTransport, Status: http.StatusBadGateway, Msg: sanitizeMsg(doErr.Error())}
+	}
+	defer handle.Close()
+	if handle.StatusCode >= 400 {
+		raw := drainStream(handle)
+		kind := Classify(handle.StatusCode, string(raw))
+		return nil, &ExecError{Kind: kind, Status: handle.StatusCode, Msg: sanitizeMsg(truncateBody(raw)),
+			RetryAfterSec: retryAfterFor(string(raw), handle.Headers.Get("Retry-After"), time.Now()),
+			Restricted:    isAccountRestricted(string(raw))}
+	}
+	br := bufio.NewReaderSize(&streamReader{handle: handle}, 64*1024)
+	first, readErr := readMeaningfulByte(br)
+	if readErr != nil {
+		if errors.Is(readErr, io.EOF) {
+			return nil, &ExecError{Kind: ErrServer, Status: http.StatusBadGateway, Msg: errEmptyStream.Error()}
+		}
+		return nil, &ExecError{Kind: ErrTransport, Status: http.StatusBadGateway, Msg: "stream read error"}
+	}
+	if first == '{' {
+		raw, err := io.ReadAll(br)
+		if err != nil {
+			return nil, &ExecError{Kind: ErrTransport, Status: http.StatusBadGateway, Msg: "stream read error"}
+		}
+		raw = append([]byte{first}, raw...)
+		raw, execErr := decodeBufferedOrSSEBody(raw, handle.Headers.Get("Retry-After"))
+		return raw, execErr
+	}
+	raw, execErr := aggregateBody(io.MultiReader(bytes.NewReader([]byte{first}), br), handle.Headers.Get("Retry-After"))
+	return raw, execErr
+}
+
+func decodeBufferedOrSSEBody(raw []byte, retryAfterHeader string) ([]byte, *ExecError) {
+	var directJSON map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &directJSON); err == nil && directJSON != nil {
+		if bizErr := checkBusinessError(raw, retryAfterHeader); bizErr != nil {
+			return nil, bizErr
+		}
+		return raw, nil
+	}
+	return aggregateBody(bytes.NewReader(raw), retryAfterHeader)
+}
+
+func aggregateBody(source io.Reader, retryAfterHeader string) ([]byte, *ExecError) {
+	raw, err := Aggregate(source)
+	if err == nil {
+		return raw, nil
+	}
+	var execErr *ExecError
+	if errors.As(err, &execErr) {
+		if execErr.RetryAfterSec == 0 {
+			execErr.RetryAfterSec = retryAfterFor("", retryAfterHeader, time.Now())
+		}
+		return nil, execErr
+	}
+	if errors.Is(err, ErrMissingTerminal) {
+		return nil, &ExecError{Kind: ErrStreamTruncated, Status: http.StatusBadGateway, Msg: err.Error()}
+	}
+	if errors.Is(err, errEmptyStream) {
+		return nil, &ExecError{Kind: ErrServer, Status: http.StatusBadGateway, Msg: err.Error()}
+	}
+	return nil, &ExecError{Kind: ErrTransport, Status: http.StatusBadGateway, Msg: "stream read error"}
+}
+
+func readMeaningfulByte(br *bufio.Reader) (byte, error) {
+	atLineStart := true
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			if b == '\n' {
+				atLineStart = true
+			}
+			continue
+		}
+		if atLineStart && b == ':' {
+			for {
+				b, err = br.ReadByte()
+				if err != nil {
+					return 0, err
+				}
+				if b == '\n' {
+					atLineStart = true
+					break
+				}
+			}
+			continue
+		}
+		return b, nil
+	}
 }
 
 // ExecuteStream 流式执行：经宿主 do_stream 桥直连上游 SSE，逐 chunk 转发裸

@@ -35,6 +35,12 @@ func TestExecutorModelErrorsKeepRPCSemantics(t *testing.T) {
 				switch method {
 				case pluginabi.MethodHostHTTPDo:
 					return json.Marshal(hostHTTPResponse{StatusCode: http.StatusBadRequest, Body: []byte(tc.body)})
+				case pluginabi.MethodHostHTTPDoStream:
+					return json.Marshal(hostHTTPStreamResponse{StatusCode: http.StatusBadRequest, StreamID: "model-error-upstream"})
+				case pluginabi.MethodHostHTTPStreamRead:
+					return json.Marshal(hostHTTPStreamChunk{Payload: []byte(tc.body), Done: true})
+				case pluginabi.MethodHostHTTPStreamClose:
+					return json.RawMessage(`{}`), nil
 				case pluginabi.MethodHostAuthList:
 					return json.RawMessage(`{"files":[{"id":"selected","provider":"workbuddy","auth_index":"index"}]}`), nil
 				case pluginabi.MethodHostAuthGet:

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -80,19 +79,9 @@ func executorExecute(ctx context.Context, req rpcExecutorRequest) (pluginapi.Exe
 	if execErr != nil {
 		return pluginapi.ExecutorResponse{}, recordExecutorFailure(req, execErr)
 	}
-	// Execute 强制 stream:true，上游返回 SSE 流；聚合为单个 chat.completion JSON。
-	aggregated, aggErr := wbexecutor.Aggregate(bytes.NewReader(raw))
-	if aggErr != nil {
-		var directJSON map[string]json.RawMessage
-		if json.Unmarshal(raw, &directJSON) != nil || directJSON == nil {
-			return pluginapi.ExecutorResponse{}, aggErr
-		}
-		aggregated = raw
-	}
-	// 注入公开模型 ID（聚合后覆盖内部模型名）。
-	aggregated = injectModelField(aggregated, execReq.PublicModelID)
+	raw = injectModelField(raw, execReq.PublicModelID)
 	return pluginapi.ExecutorResponse{
-		Payload: aggregated,
+		Payload: raw,
 		Headers: http.Header{"Content-Type": {"application/json"}},
 	}, nil
 }
