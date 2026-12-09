@@ -104,6 +104,9 @@ func Aggregate(r io.Reader) ([]byte, error) {
 			}
 			continue
 		}
+		if bizErr := checkBusinessError([]byte(payload), ""); bizErr != nil {
+			return nil, bizErr
+		}
 		var chunk map[string]any
 		if json.Unmarshal([]byte(payload), &chunk) != nil {
 			if err == io.EOF {

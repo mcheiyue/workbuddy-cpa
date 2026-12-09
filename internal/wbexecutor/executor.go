@@ -83,7 +83,7 @@ func postWithBody(ctx context.Context, cfg Config, req ExecuteRequest, body []by
 			Restricted:    isAccountRestricted(string(raw))}
 	}
 	// 上游可能在 HTTP 200 内嵌业务错误。
-	if bizErr := checkBusinessError(raw); bizErr != nil {
+	if bizErr := checkBusinessError(raw, resp.Header.Get("Retry-After")); bizErr != nil {
 		return nil, bizErr
 	}
 	return raw, nil
@@ -136,16 +136,26 @@ func executeStream(ctx context.Context, cfg Config, req ExecuteRequest) *ExecErr
 		body = rewriteSystemNeutral(body)
 		neutralized = true
 	}
-	execErr := streamWithBody(ctx, cfg, req, body)
-	if execErr != nil && cfg.ContentDegrade != nil && degradeTriggerKind(execErr.Kind) && !neutralized {
+	var emitted bool
+	execErr := streamWithBody(ctx, cfg, req, body, &emitted)
+	if execErr != nil && !emitted && cfg.ContentDegrade != nil && degradeTriggerKind(execErr.Kind) && !neutralized {
 		cfg.ContentDegrade.Trigger()
-		execErr = streamWithBody(ctx, cfg, req, rewriteSystemNeutral(body))
+		emitted = false
+		execErr = streamWithBody(ctx, cfg, req, rewriteSystemNeutral(body), &emitted)
 	}
 	return execErr
 }
 
 // streamWithBody 以给定 body 完成一次上游流式请求（状态码/首字节判定 + pump）。
-func streamWithBody(ctx context.Context, cfg Config, req ExecuteRequest, body []byte) *ExecError {
+func streamWithBody(ctx context.Context, cfg Config, req ExecuteRequest, body []byte, emitted *bool) *ExecError {
+	streamEmit := cfg.StreamEmit
+	cfg.StreamEmit = func(streamID string, payload []byte) error {
+		if err := streamEmit(streamID, payload); err != nil {
+			return err
+		}
+		*emitted = true
+		return nil
+	}
 	httpReq, reqErr := buildUpstreamRequest(ctx, req, body)
 	if reqErr != nil {
 		return reqErr
@@ -177,16 +187,17 @@ func streamWithBody(ctx context.Context, cfg Config, req ExecuteRequest, body []
 	if first == '{' {
 		rest, _ := io.ReadAll(io.LimitReader(br, 1<<20))
 		raw := append([]byte{first}, rest...)
-		if bizErr := checkBusinessError(raw); bizErr != nil {
+		if bizErr := checkBusinessError(raw, handle.Headers.Get("Retry-After")); bizErr != nil {
 			return bizErr
 		}
 		// JSON 但非业务错误：br 已耗尽，pumpStream 走 empty-stream 收尾（对齐旧路径）。
-		return pumpStream(cfg, req.AuthID, req.StreamID, br, req.PublicModelID)
+		return pumpStream(cfg, req.AuthID, req.StreamID, br, req.PublicModelID, handle.Headers.Get("Retry-After"))
 	}
+
 	if err := br.UnreadByte(); err != nil {
 		return &ExecError{Kind: ErrTransport, Status: http.StatusBadGateway, Msg: "stream read error"}
 	}
-	return pumpStream(cfg, req.AuthID, req.StreamID, br, req.PublicModelID)
+	return pumpStream(cfg, req.AuthID, req.StreamID, br, req.PublicModelID, handle.Headers.Get("Retry-After"))
 }
 
 // CountTokens 估算 token 数（粗略按 4 字节/token）。
@@ -235,7 +246,7 @@ func injectModel(raw []byte, publicModel string) []byte {
 }
 
 // checkBusinessError 检查 HTTP 200 body 是否内嵌业务错误（code 非 0）。
-func checkBusinessError(raw []byte) *ExecError {
+func checkBusinessError(raw []byte, retryAfterHeader string) *ExecError {
 	var env struct {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
@@ -251,8 +262,9 @@ func checkBusinessError(raw []byte) *ExecError {
 		kind = ErrClient
 	}
 	return &ExecError{Kind: kind, Status: http.StatusOK,
-		Msg:        fmt.Sprintf("code=%d msg=%s", env.Code, truncateBody([]byte(env.Msg))),
-		Restricted: isAccountRestricted(string(raw))}
+		Msg:           fmt.Sprintf("code=%d msg=%s", env.Code, truncateBody([]byte(env.Msg))),
+		RetryAfterSec: retryAfterFor(string(raw), retryAfterHeader, time.Now()),
+		Restricted:    isAccountRestricted(string(raw))}
 }
 
 // truncateBody 截断 body 用于错误消息（保留 code/type/message，不含 token）。

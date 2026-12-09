@@ -212,6 +212,13 @@ func Classify(status int, body string) ErrKind {
 	if status == http.StatusTooManyRequests && (strings.Contains(lower, "queue.waiting") || hasBusinessCode(body, "6020")) {
 		return ErrGlobalQueue
 	}
+	// 内容策略拦截也会以 HTTP 200 的 SSE 业务错误码承载，不能只在 HTTP 4xx 分支判定。
+	if status == http.StatusOK && hasBusinessCode(body, "11128") {
+		return ErrContentBlocked
+	}
+	if strings.Contains(lower, "blocked by security policy") || strings.Contains(lower, "unapproved channel") {
+		return ErrContentBlocked
+	}
 	// 限流文案（通用 fallback）。
 	if status == http.StatusTooManyRequests || strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many requests") {
 		return ErrSoftRate
