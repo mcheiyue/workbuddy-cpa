@@ -2,21 +2,15 @@ package main
 
 import (
 	"encoding/json"
-	"math/rand"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-func fixedClock(t time.Time) func() time.Time { return func() time.Time { return t } }
-
-func testState(seed int64) *schedulerState {
+func testState(_ int64) *schedulerState {
 	s := newSchedulerState()
-	s.now = fixedClock(time.Now())
-	s.rng = rand.New(rand.NewSource(seed))
 	globalSchedulerState = s
 	return s
 }
@@ -109,29 +103,28 @@ func TestSchedulerPick_AllCooldownDelegates(t *testing.T) {
 	}
 }
 
-// (e) credits weighting picks the credited candidate with seeded randomness
 func TestSchedulerPick_CreditsWeighted(t *testing.T) {
 	s := testState(42)
 	defer restoreState()
-	s.setCredits("auth-1", 100)
-	s.setCredits("auth-2", 10)
-
+	s.setCredits("auth-low", 1)
+	s.setCredits("auth-high", 3)
 	req := pluginapi.SchedulerPickRequest{
 		Model: "gpt-5",
 		Candidates: []pluginapi.SchedulerAuthCandidate{
-			{ID: "auth-1", Provider: pluginID, Priority: 10}, {ID: "auth-2", Provider: pluginID, Priority: 20},
+			{ID: "auth-low", Provider: pluginID, Priority: 10},
+			{ID: "auth-high", Provider: pluginID, Priority: 10},
 		},
 	}
 	counts := map[string]int{}
-	for i := range 200 {
+	for i := range 42 {
 		resp := schedulerPick(req)
 		if !resp.Handled {
 			t.Fatalf("iteration %d: expected handled", i)
 		}
 		counts[resp.AuthID]++
 	}
-	if counts["auth-1"] < 150 {
-		t.Fatalf("auth-1 should dominate, got %v", counts)
+	if counts["auth-low"] != 11 || counts["auth-high"] != 31 {
+		t.Fatalf("42 picks with remaining-credit weights 1:3 yielded %v, want low=11 high=31", counts)
 	}
 }
 
@@ -140,7 +133,6 @@ func TestSchedulerPick_Concurrent(t *testing.T) {
 	s := testState(1)
 	defer restoreState()
 	s.setCooldown("auth-1", "gpt-5")
-	s.setCredits("auth-2", 50)
 
 	req := pluginapi.SchedulerPickRequest{
 		Model:   "gpt-5",
@@ -181,9 +173,8 @@ func TestSchedulerCapabilityDeclared(t *testing.T) {
 
 // (h) RPC round-trip
 func TestHandleSchedulerMethod_RoundTrip(t *testing.T) {
-	s := testState(42)
+	testState(42)
 	defer restoreState()
-	s.setCredits("auth-2", 100)
 
 	req := pluginapi.SchedulerPickRequest{
 		Provider:  "workbuddy",

@@ -1,7 +1,8 @@
 package main
 
 import (
-	"math/rand"
+	"math"
+	"strings"
 	"sync"
 	"time"
 )
@@ -19,12 +20,12 @@ const stickyMax = 1024
 // All fields are goroutine-safe via mu.
 type schedulerState struct {
 	mu       sync.RWMutex
-	credits  map[string]creditsSnapshot // authID → snapshot
-	cooldown map[string]time.Time       // authID:model → expiry
-	sticky   *lruMap                    // stickyKey → authID
-	now      func() time.Time           // test seam; nil = time.Now
-	rngMu    sync.Mutex                 // guards rng (math/rand.Rand is not concurrent-safe)
-	rng      *rand.Rand                 // test seam; nil = global rand
+	credits  map[string]creditsSnapshot
+	cooldown map[string]time.Time
+	sticky   *lruMap
+	last     map[rotationKey]string
+	weighted map[rotationKey]weightedRotation
+	now      func() time.Time
 }
 
 type creditsSnapshot struct {
@@ -32,22 +33,24 @@ type creditsSnapshot struct {
 	obtained time.Time
 }
 
+type rotationKey struct {
+	priority     int
+	candidateIDs string
+}
+
+type weightedRotation struct {
+	current map[string]float64
+	weights map[string]float64
+}
+
 func newSchedulerState() *schedulerState {
 	return &schedulerState{
 		credits:  make(map[string]creditsSnapshot),
 		cooldown: make(map[string]time.Time),
 		sticky:   newLRUMap(stickyMax),
+		last:     make(map[rotationKey]string),
+		weighted: make(map[rotationKey]weightedRotation),
 	}
-}
-
-// float64 returns a random float64 in [0, 1). Thread-safe.
-func (s *schedulerState) float64() float64 {
-	s.rngMu.Lock()
-	defer s.rngMu.Unlock()
-	if s.rng != nil {
-		return s.rng.Float64()
-	}
-	return rand.Float64()
 }
 
 func (s *schedulerState) clock() time.Time {
@@ -57,22 +60,92 @@ func (s *schedulerState) clock() time.Time {
 	return time.Now()
 }
 
-// setCredits stores a credits snapshot for an authID.
+func (s *schedulerState) selectAuth(priority int, stickyKey string, availableIDs, candidateIDs []string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if stickyKey != "" {
+		if authID, ok := s.sticky.get(stickyKey); ok {
+			for _, candidateID := range availableIDs {
+				if authID == candidateID {
+					return authID
+				}
+			}
+		}
+	}
+	key := rotationKey{priority: priority, candidateIDs: strings.Join(candidateIDs, "\x00")}
+	weights := make(map[string]float64, len(candidateIDs))
+	now := s.clock()
+	for _, candidateID := range candidateIDs {
+		snapshot, ok := s.credits[candidateID]
+		if !ok || now.Sub(snapshot.obtained) > creditsTTL {
+			delete(s.weighted, key)
+			chosen := s.rotateAuth(key, candidateIDs)
+			if stickyKey != "" {
+				s.sticky.set(stickyKey, chosen)
+			}
+			return chosen
+		}
+		weights[candidateID] = math.Max(snapshot.credits, 0) + 0.1
+	}
+	chosen := s.weightedAuth(key, candidateIDs, weights)
+	if stickyKey != "" {
+		s.sticky.set(stickyKey, chosen)
+	}
+	return chosen
+}
+
 func (s *schedulerState) setCredits(authID string, credits float64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.credits[authID] = creditsSnapshot{credits: credits, obtained: s.clock()}
 }
 
-// getCredits returns the credits for an authID if still within TTL.
-func (s *schedulerState) getCredits(authID string) (float64, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	snap, ok := s.credits[authID]
-	if !ok || s.clock().Sub(snap.obtained) > creditsTTL {
-		return 0, false
+func (s *schedulerState) rotateAuth(key rotationKey, candidateIDs []string) string {
+	index := 0
+	if lastID := s.last[key]; lastID != "" {
+		for i, candidateID := range candidateIDs {
+			if candidateID == lastID {
+				index = (i + 1) % len(candidateIDs)
+				break
+			}
+		}
 	}
-	return snap.credits, true
+	authID := candidateIDs[index]
+	s.last[key] = authID
+	return authID
+}
+
+func (s *schedulerState) weightedAuth(key rotationKey, candidateIDs []string, weights map[string]float64) string {
+	state := s.weighted[key]
+	reset := len(state.weights) != len(weights)
+	for authID, weight := range weights {
+		if state.weights[authID] != weight {
+			reset = true
+			break
+		}
+	}
+	if reset {
+		state = weightedRotation{
+			current: make(map[string]float64, len(candidateIDs)),
+			weights: make(map[string]float64, len(weights)),
+		}
+		for authID, weight := range weights {
+			state.weights[authID] = weight
+		}
+	}
+	totalWeight := 0.0
+	chosen := candidateIDs[0]
+	for _, authID := range candidateIDs {
+		state.current[authID] += weights[authID]
+		totalWeight += weights[authID]
+		if state.current[authID] > state.current[chosen] {
+			chosen = authID
+		}
+	}
+	state.current[chosen] -= totalWeight
+	s.weighted[key] = state
+	s.last[key] = chosen
+	return chosen
 }
 
 // setCooldown records a model-scoped cooldown for (authID, model).
@@ -98,21 +171,6 @@ func (s *schedulerState) isCoolingDown(authID, model string) bool {
 
 func cooldownKey(authID, model string) string {
 	return authID + ":" + model
-}
-
-// stickyGet returns the authID bound to key, if present.
-// Full lock: lruMap.get touches recency order (mutates).
-func (s *schedulerState) stickyGet(key string) (string, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.sticky.get(key)
-}
-
-// stickySet binds key to authID. Evicts oldest if at capacity.
-func (s *schedulerState) stickySet(key, authID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.sticky.set(key, authID)
 }
 
 // lruMap is a simple LRU: map + ring of keys for eviction order.
