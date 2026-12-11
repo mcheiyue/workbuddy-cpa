@@ -39,6 +39,9 @@ func TestBuildWakes_GlobalIncludesQuotaSnapshot(t *testing.T) {
 // TestRunQuotaSnapshot_RecordsLedgerTicker 快照成功后写 credits-ledger ticker 行
 // （auth_id/balance/source 三字段与 checkin 路径同款）；finishTask 记成功。
 func TestRunQuotaSnapshot_RecordsLedgerTicker(t *testing.T) {
+	previousState := globalSchedulerState
+	globalSchedulerState = newSchedulerState()
+	t.Cleanup(func() { globalSchedulerState = previousState })
 	client := &http.Client{Transport: &mockTransport{handler: func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"code":0,"msg":"","data":{"Response":{"Data":{"TotalDosage":10000,"Accounts":[{"PackageName":"P1","CapacitySize":5000,"CapacityRemain":3000,"CycleCapacitySize":5000,"CycleCapacityRemain":3000}]}}}}`))
@@ -74,6 +77,12 @@ func TestRunQuotaSnapshot_RecordsLedgerTicker(t *testing.T) {
 	last := snap[len(snap)-1]
 	if last.AuthID != "gq1" || last.Balance != 3000 || last.Source != "ticker" {
 		t.Fatalf("last=%+v, want auth=gq1 bal=3000 src=ticker", last)
+	}
+	globalSchedulerState.mu.RLock()
+	quota, ok := globalSchedulerState.credits["gq1"]
+	globalSchedulerState.mu.RUnlock()
+	if !ok || quota.credits != 3000 {
+		t.Fatalf("scheduler snapshot=%+v, present=%v; want balance 3000", quota, ok)
 	}
 }
 
