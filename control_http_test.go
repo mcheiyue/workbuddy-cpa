@@ -56,6 +56,9 @@ func controlTestCredential() []byte {
 // TestQuotaRefreshHandler_DirectNotHostBridged 控制面 quota 必须直连：
 // 宿主桥调用（MethodHostHTTPDo）是违规；真实配额经注入的直连 client 返回。
 func TestQuotaRefreshHandler_DirectNotHostBridged(t *testing.T) {
+	previousState := globalSchedulerState
+	globalSchedulerState = newSchedulerState()
+	t.Cleanup(func() { globalSchedulerState = previousState })
 	var violations []string
 	svc := &managementService{
 		hostCall: controlPlaneHostCall(&violations, nil, controlTestCredential()),
@@ -85,6 +88,12 @@ func TestQuotaRefreshHandler_DirectNotHostBridged(t *testing.T) {
 	}
 	if len(violations) != 0 {
 		t.Fatalf("control plane used host HTTP bridge: %v", violations)
+	}
+	globalSchedulerState.mu.RLock()
+	snapshot, ok := globalSchedulerState.credits["cn1"]
+	globalSchedulerState.mu.RUnlock()
+	if !ok || snapshot.credits != 3000 {
+		t.Fatalf("quota refresh snapshot=%+v, present=%v; want balance 3000", snapshot, ok)
 	}
 }
 

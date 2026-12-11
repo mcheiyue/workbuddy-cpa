@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -67,5 +68,36 @@ func TestRunCheckin_AlreadyIsNotErr(t *testing.T) {
 	}
 	if gotErr != nil {
 		t.Fatalf("already(10001) must count as ok per ref CheckinAlready, got err=%v", gotErr)
+	}
+}
+
+func TestRunCheckin_StoresQuotaSnapshot(t *testing.T) {
+	previousState := globalSchedulerState
+	globalSchedulerState = newSchedulerState()
+	t.Cleanup(func() { globalSchedulerState = previousState })
+	ticker := &opsTicker{
+		now: time.Now,
+		hostHTTPFn: func(_ string) (*http.Client, error) {
+			return &http.Client{Transport: &mockTransport{handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if strings.Contains(r.URL.Path, "daily-checkin") {
+					w.Write([]byte(`{"code":0,"msg":"","data":{}}`))
+					return
+				}
+				w.Write([]byte(`{"code":0,"msg":"","data":{"Response":{"Data":{"TotalDosage":10000,"Accounts":[{"CycleCapacitySize":10000,"CycleCapacityRemain":3000}]}}}}`))
+			}}}, nil
+		},
+	}
+	ticker.runCheckin(accountInfo{
+		authIndex:  "cn-snapshot",
+		callbackID: "cn-snapshot",
+		realm:      wbauth.RealmCN,
+		cred:       wbauth.Credential{AccessToken: "test-token"},
+	})
+	globalSchedulerState.mu.RLock()
+	snapshot, ok := globalSchedulerState.credits["cn-snapshot"]
+	globalSchedulerState.mu.RUnlock()
+	if !ok || snapshot.credits != 3000 {
+		t.Fatalf("scheduler snapshot=%+v, present=%v; want balance 3000", snapshot, ok)
 	}
 }

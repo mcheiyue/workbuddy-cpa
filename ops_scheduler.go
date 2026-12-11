@@ -216,6 +216,7 @@ func (t *opsTicker) runCheckin(acct accountInfo) {
 		deadSessions.clear(acct.authIndex) // 成功证明 session 未死，清计次
 		remain, _, _, _, qerr := resourceSummary(client, acct.realm, acct.cred)
 		if qerr == nil {
+			globalSchedulerState.setCredits(acct.authIndex, float64(remain))
 			globalLedger.append(ledgerEntry{
 				Ts:      t.now(),
 				AuthID:  acct.authIndex,
@@ -232,6 +233,7 @@ func isWorkbuddyProvider(f pluginapi.HostAuthFileEntry) bool {
 
 // RecordManualLedger records a credits observation from a manual quota fetch.
 func RecordManualLedger(authID string, balance int64) {
+	globalSchedulerState.setCredits(authID, float64(balance))
 	globalLedger.append(ledgerEntry{
 		Ts:      time.Now(),
 		AuthID:  authID,
