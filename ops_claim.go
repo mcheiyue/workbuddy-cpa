@@ -198,7 +198,12 @@ func (t *opsTicker) runClaimCredits(acct accountInfo) {
 		claimErr = err
 		return
 	}
-	_, claimErr = claimCredits(client, acct.realm, acct.cred)
+	cred, err := t.freshCred(acct)
+	if err != nil {
+		claimErr = err
+		return
+	}
+	_, claimErr = claimCredits(client, wbauth.ResolveRealm(cred.Realm, cred.Domain), cred)
 }
 
 // claimCredits tries to claim all available tiers and returns results.

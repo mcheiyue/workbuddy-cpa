@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"sync"
@@ -18,6 +19,7 @@ type opsTicker struct {
 	started        bool
 	spawned        map[string]bool // authIndex → already-spawned loop
 	stopCh         chan struct{}
+	rescan         chan struct{}
 	wg             sync.WaitGroup
 	now            func() time.Time
 	tickHook       func(authID string, err error)
@@ -47,6 +49,7 @@ func (t *opsTicker) start() {
 	t.started = true
 	t.spawned = make(map[string]bool)
 	t.stopCh = make(chan struct{})
+	t.rescan = make(chan struct{}, 1)
 	t.wg.Add(1)
 	go t.run()
 }
@@ -79,6 +82,19 @@ func (t *opsTicker) run() {
 			return
 		case <-ticker.C:
 			t.spawnTickers()
+		case <-t.rescan:
+			t.spawnTickers()
+		}
+	}
+}
+
+func (t *opsTicker) requestScan() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.started && t.rescan != nil {
+		select {
+		case t.rescan <- struct{}{}:
+		default:
 		}
 	}
 }
@@ -95,7 +111,7 @@ func (t *opsTicker) spawnTickers() {
 	}
 	for _, acct := range accounts {
 		if deadSessions.isDisabled(acct.authIndex) {
-			continue // 已禁用（12153 连续 3 次）不重建 loop；解禁 = 重登换新 authIndex
+			continue // 重登完成确认前不重建禁用账号的循环。
 		}
 		if t.spawned[acct.authIndex] {
 			continue
@@ -147,6 +163,12 @@ func (t *opsTicker) discoverAccounts() []accountInfo {
 		}
 		var auth pluginapi.HostAuthGetResponse
 		if json.Unmarshal(rawAuth, &auth) != nil {
+			continue
+		}
+		var policy struct {
+			Disabled bool `json:"disabled"`
+		}
+		if json.Unmarshal(auth.JSON, &policy) != nil || policy.Disabled || f.Disabled {
 			continue
 		}
 		cred, perr := wbauth.Parse(auth.JSON)
@@ -208,13 +230,25 @@ func (t *opsTicker) runCheckin(acct accountInfo) {
 		checkErr = err
 		return
 	}
-	checkErr = doCheckin(client, acct.realm, acct.cred)
+	cred, err := t.freshCred(acct)
+	if err != nil {
+		checkErr = err
+		return
+	}
+	realm := wbauth.ResolveRealm(cred.Realm, cred.Domain)
+	checkErr = doCheckin(client, realm, cred)
 	already = checkErr != nil && isAlreadyCheckin(checkErr)
+	current, readErr := t.freshCred(acct)
+	if readErr != nil || credentialDigest(current) != credentialDigest(cred) {
+		already = false
+		checkErr = fmt.Errorf("credential changed during check-in")
+		return
+	}
 	if isSessionDead(checkErr) {
 		deadSessions.note(acct.authIndex) // 连续 3 次 12153 → 禁用（B1/挂起#4）
 	} else if checkErr == nil || isAlreadyCheckin(checkErr) {
 		deadSessions.clear(acct.authIndex) // 成功证明 session 未死，清计次
-		remain, _, _, _, qerr := resourceSummary(client, acct.realm, acct.cred)
+		remain, _, _, _, qerr := resourceSummary(client, realm, cred)
 		if qerr == nil {
 			globalSchedulerState.setCredits(acct.authIndex, float64(remain))
 			globalLedger.append(ledgerEntry{

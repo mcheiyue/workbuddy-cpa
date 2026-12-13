@@ -77,7 +77,8 @@ func TestFinishTaskAppendsGlobal(t *testing.T) {
 func TestRunCheckinAlreadyLogged(t *testing.T) {
 	before := len(globalTaskLog.snapshot())
 	ticker := &opsTicker{
-		now: time.Now,
+		now:        time.Now,
+		callHostFn: savedCredentialHost(t, wbauth.Credential{AccessToken: "tok", Realm: wbauth.RealmCN}),
 		hostHTTPFn: func(string) (*http.Client, error) {
 			return &http.Client{Transport: &mockTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")

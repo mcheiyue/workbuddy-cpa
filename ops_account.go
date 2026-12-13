@@ -72,6 +72,12 @@ func buildWakes(now time.Time, realm string) []opsWake {
 // 待办清空后按明日槽重建；stopCh 关闭即退出。
 func (t *opsTicker) accountLoop(acct accountInfo) {
 	defer t.wg.Done()
+	defer func() {
+		t.mu.Lock()
+		delete(t.spawned, acct.authIndex)
+		t.mu.Unlock()
+		t.requestScan()
+	}()
 	jitter := time.Duration(rand.Intn(30)) * time.Minute
 	timer := time.NewTimer(jitter)
 	select {
@@ -113,7 +119,7 @@ func (t *opsTicker) accountLoop(acct accountInfo) {
 		task := pending[idx].task
 		pending = append(pending[:idx], pending[idx+1:]...)
 		if deadSessions.isDisabled(acct.authIndex) {
-			return // 账号已禁用：停调度；重登换新 authIndex 后 spawn 重建
+			return // 账号已禁用：释放循环，重登完成后按同一 index 重建。
 		}
 		task.run(t, acct)
 	}
@@ -212,6 +218,10 @@ func (t *opsTicker) runKeepalive(acct accountInfo) {
 		defer cancel()
 		refreshed, err := wbauth.Refresh(ctx, client, wbauth.RealmBase(realm), wbauth.RealmOrigin(realm), cred)
 		if err != nil {
+			current, readErr := t.freshCred(acct)
+			if readErr != nil || credentialDigest(current) != credentialDigest(cred) {
+				return wbauth.RefreshResult{}, fmt.Errorf("credential changed during refresh")
+			}
 			var rejected *wbauth.RefreshRejectedError
 			if errors.As(err, &rejected) {
 				// RT 拒绝不单独证明未到期的 AT 失效；保留已有访问拒绝和未知到期的计次规则。
@@ -222,21 +232,30 @@ func (t *opsTicker) runKeepalive(acct accountInfo) {
 			}
 			return wbauth.RefreshResult{}, fmt.Errorf("%s", checkinErrorMask(err))
 		}
-		deadSessions.clear(acct.authIndex) // 刷新成功清误判计数（ref scheduler keepalive 语义）
 		data := refreshed.Credential.AuthData(acct.fileName)
 		// 写回保留宿主侧外来顶层键（priority/disabled 等）：宿主 saveAuthFile 裸写，
 		// 在轮换 token 前取快照并锁住写回，防止受限停用与保活互相覆盖。
-		payloadJSON, err := mergeForeignAuthMetadata(oldRaw, data.StorageJSON)
-		if err != nil {
-			return refreshed, err
-		}
 		var saveErr error
 		for range 3 {
+			currentRaw, readErr := t.authPhysicalJSON(acct.authIndex)
+			if readErr != nil {
+				return refreshed, readErr
+			}
+			current, parseErr := wbauth.Parse(currentRaw)
+			if parseErr != nil || credentialDigest(current) != credentialDigest(cred) {
+				return refreshed, fmt.Errorf("credential changed during refresh")
+			}
+			// shortcut: 宿主 save 无 CAS；重读挡住已发生的重登，完整并发原子性需宿主提供条件写入。
+			payloadJSON, mergeErr := mergeForeignAuthMetadata(currentRaw, data.StorageJSON)
+			if mergeErr != nil {
+				return refreshed, mergeErr
+			}
 			_, saveErr = t.callHost(pluginabi.MethodHostAuthSave, pluginapi.HostAuthSaveRequest{
 				Name: acct.fileName,
 				JSON: payloadJSON,
 			})
 			if saveErr == nil {
+				deadSessions.clear(acct.authIndex)
 				return refreshed, nil // 宿主 upsert 内存记录，懒刷新路径同步看到新 token
 			}
 			time.Sleep(time.Second)

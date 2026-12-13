@@ -49,6 +49,7 @@ func TestRunQuotaSnapshot_RecordsLedgerTicker(t *testing.T) {
 	hookErr := "unset"
 	ticker := &opsTicker{
 		now:        time.Now,
+		callHostFn: savedCredentialHost(t, wbauth.Credential{AccessToken: "tok", Realm: wbauth.RealmGlobal}),
 		hostHTTPFn: func(string) (*http.Client, error) { return client, nil },
 		tickHook: func(id string, err error) {
 			if id != "gq1" {
@@ -95,6 +96,7 @@ func TestRunQuotaSnapshot_UpstreamErrorNoLedger(t *testing.T) {
 	var hookErr error
 	ticker := &opsTicker{
 		now:        time.Now,
+		callHostFn: savedCredentialHost(t, wbauth.Credential{AccessToken: "bad", Realm: wbauth.RealmGlobal}),
 		hostHTTPFn: func(string) (*http.Client, error) { return client, nil },
 		tickHook:   func(_ string, err error) { hookErr = err },
 	}

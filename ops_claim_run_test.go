@@ -102,6 +102,7 @@ func TestRunClaimCredits_FiresHook(t *testing.T) {
 	var hookErr error
 	var hookID string
 	ticker := &opsTicker{
+		callHostFn: savedCredentialHost(t, wbauth.Credential{AccessToken: "tok", Realm: wbauth.RealmCN}),
 		hostHTTPFn: func(string) (*http.Client, error) {
 			return &http.Client{Transport: &mockTransport{handler: func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")

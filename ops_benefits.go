@@ -154,5 +154,10 @@ func (t *opsTicker) runClaimBenefits(acct accountInfo) {
 		claimErr = err
 		return
 	}
-	_, claimErr = claimAllBenefits(client, acct.realm, acct.cred)
+	cred, err := t.freshCred(acct)
+	if err != nil {
+		claimErr = err
+		return
+	}
+	_, claimErr = claimAllBenefits(client, wbauth.ResolveRealm(cred.Realm, cred.Domain), cred)
 }

@@ -44,7 +44,8 @@ func TestRunCheckin_AlreadyIsNotErr(t *testing.T) {
 	var gotErr error
 	var hooked atomic.Bool
 	ticker := &opsTicker{
-		now: time.Now,
+		now:        time.Now,
+		callHostFn: savedCredentialHost(t, wbauth.Credential{AccessToken: "tok", Realm: wbauth.RealmCN}),
 		hostHTTPFn: func(_ string) (*http.Client, error) {
 			return &http.Client{Transport: &mockTransport{handler: func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
@@ -76,7 +77,8 @@ func TestRunCheckin_StoresQuotaSnapshot(t *testing.T) {
 	globalSchedulerState = newSchedulerState()
 	t.Cleanup(func() { globalSchedulerState = previousState })
 	ticker := &opsTicker{
-		now: time.Now,
+		now:        time.Now,
+		callHostFn: savedCredentialHost(t, wbauth.Credential{AccessToken: "test-token", Realm: wbauth.RealmCN}),
 		hostHTTPFn: func(_ string) (*http.Client, error) {
 			return &http.Client{Transport: &mockTransport{handler: func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")

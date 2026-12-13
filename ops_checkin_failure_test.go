@@ -48,6 +48,7 @@ func TestRunCheckinTransientFailuresDoNotDisableOrWriteQuota(t *testing.T) {
 			var checkErr error
 			ticker := &opsTicker{
 				now:        time.Now,
+				callHostFn: savedCredentialHost(t, wbauth.Credential{AccessToken: "synthetic-access-token", Realm: wbauth.RealmCN}),
 				hostHTTPFn: func(string) (*http.Client, error) { return &http.Client{Transport: tc.trip}, nil },
 				tickHook:   func(_ string, err error) { checkErr = err },
 			}

@@ -163,3 +163,68 @@ func TestRunKeepalive_ConcurrentRefreshUsesFreshToken(t *testing.T) {
 		t.Fatalf("hook errors=%d, want 0 (all callers reuse shared result)", n)
 	}
 }
+
+func TestRunKeepaliveDropsResultAfterRelogin(t *testing.T) {
+	view := &sharedAuthView{raw: rtStorage("old-refresh")}
+	var saves int
+	var outcome error
+	ticker := &opsTicker{
+		now: time.Now,
+		callHostFn: func(method string, payload any) (json.RawMessage, error) {
+			switch method {
+			case pluginabi.MethodHostAuthGet:
+				return json.Marshal(pluginapi.HostAuthGetResponse{JSON: view.get()})
+			case pluginabi.MethodHostAuthSave:
+				saves++
+			}
+			return nil, errUnexpectedMethod
+		},
+		hostHTTPFn: func(string) (*http.Client, error) {
+			return &http.Client{Transport: &mockTransport{handler: func(w http.ResponseWriter, _ *http.Request) {
+				view.set(rtStorage("relogin-refresh"))
+				w.Write([]byte(`{"code":0,"data":{"accessToken":"late-access","refreshToken":"late-refresh","expiresIn":3600}}`))
+			}}}, nil
+		},
+		tickHook: func(_ string, err error) { outcome = err },
+	}
+	ticker.runKeepalive(raceAcct())
+	if saves != 0 || outcome == nil {
+		t.Fatalf("saves=%d outcome=%v; old refresh must be discarded after same-UID relogin", saves, outcome)
+	}
+	cred, err := wbauth.Parse(view.get())
+	if err != nil || cred.RefreshToken != "relogin-refresh" {
+		t.Fatal("late refresh replaced the saved relogin credential")
+	}
+}
+
+func TestRunKeepaliveDropsLateRejectionAfterRelogin(t *testing.T) {
+	d := swapDeadCounter(t)
+	d.note("cn1")
+	d.note("cn1")
+	view := &sharedAuthView{raw: rtStorage("old-refresh")}
+	var saves int
+	var outcome error
+	ticker := &opsTicker{
+		now: time.Now,
+		callHostFn: func(method string, _ any) (json.RawMessage, error) {
+			switch method {
+			case pluginabi.MethodHostAuthGet:
+				return json.Marshal(pluginapi.HostAuthGetResponse{JSON: view.get()})
+			case pluginabi.MethodHostAuthSave:
+				saves++
+			}
+			return nil, errUnexpectedMethod
+		},
+		hostHTTPFn: func(string) (*http.Client, error) {
+			return &http.Client{Transport: &mockTransport{handler: func(w http.ResponseWriter, _ *http.Request) {
+				view.set(rtStorage("relogin-refresh"))
+				w.Write([]byte(`{"code":12153,"msg":"old refresh rejected"}`))
+			}}}, nil
+		},
+		tickHook: func(_ string, err error) { outcome = err },
+	}
+	ticker.runKeepalive(raceAcct())
+	if saves != 0 || outcome == nil || d.isDisabled("cn1") || d.count("cn1") != 2 {
+		t.Fatalf("saves=%d outcome=%v disabled=%t count=%d", saves, outcome, d.isDisabled("cn1"), d.count("cn1"))
+	}
+}
