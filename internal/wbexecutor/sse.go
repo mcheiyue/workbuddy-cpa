@@ -16,6 +16,8 @@ var ErrMissingTerminal = errors.New("wbexecutor: stream ended without terminal e
 // errEmptyStream 上游 200 但无有效 SSE 数据帧。
 var errEmptyStream = errors.New("wbexecutor: upstream stream contained no valid data events")
 
+var errDSMLOnlyResponse = errors.New("wbexecutor: stream contained only DSML closing-tag residue")
+
 // SSEEvent 解析后的 SSE 事件。
 type SSEEvent struct {
 	Payload []byte // 裸 JSON（不含 "data: " 前缀）
@@ -72,6 +74,10 @@ type aggregateToolCall struct {
 // Aggregate 读取完整 SSE 流，聚合 delta 为单个 chat.completion 响应。
 // ref: workbuddy2api/internal/upstream/sse.go Aggregate
 func Aggregate(r io.Reader) ([]byte, error) {
+	return aggregateWithTools(r, false)
+}
+
+func aggregateWithTools(r io.Reader, toolsEnabled bool) ([]byte, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	var (
 		id, model    string
@@ -87,6 +93,7 @@ func Aggregate(r io.Reader) ([]byte, error) {
 		toolOrder    []int
 		extraFields  map[string]any
 	)
+	var residualFilter dsmlResidualFilter
 	for {
 		line, err := br.ReadString('\n')
 		if err != nil && err != io.EOF {
@@ -144,6 +151,9 @@ func Aggregate(r io.Reader) ([]byte, error) {
 				role = r2
 			}
 			if txt, ok := delta["content"].(string); ok && txt != "" {
+				if toolsEnabled {
+					txt = residualFilter.push(txt, false)
+				}
 				content.WriteString(txt)
 			}
 			if rc, ok := delta["reasoning_content"].(string); ok && rc != "" {
@@ -192,6 +202,9 @@ func Aggregate(r io.Reader) ([]byte, error) {
 	if !sawDone {
 		return nil, ErrMissingTerminal
 	}
+	if toolsEnabled {
+		content.WriteString(residualFilter.push("", true))
+	}
 	msg := aggregateMessage{Role: role, Content: content.String()}
 	if reasoning.Len() > 0 {
 		msg.ReasoningContent = reasoning.String()
@@ -213,6 +226,12 @@ func Aggregate(r io.Reader) ([]byte, error) {
 			msg.ToolCalls = calls
 		}
 	}
+	if residualFilter.removed && strings.TrimSpace(msg.Content) == "" && !hasToolCallName(msg.ToolCalls) {
+		reason, _ := finishReason.(string)
+		if !isExplicitIncompleteTerminal(reason) {
+			return nil, errDSMLOnlyResponse
+		}
+	}
 	result := aggregateResult{
 		ID:     id,
 		Object: "chat.completion",
@@ -225,6 +244,15 @@ func Aggregate(r io.Reader) ([]byte, error) {
 		Usage: usage,
 	}
 	return json.Marshal(result)
+}
+
+func hasToolCallName(calls []aggregateToolCall) bool {
+	for _, call := range calls {
+		if strings.TrimSpace(call.Function.Name) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // mergeExtraFields 按 WorkBuddy 客户端语义合并逐帧 delta.extra_fields：

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -122,8 +123,14 @@ func TestExecutorExecuteRPCTrack(t *testing.T) {
 }
 
 // TestExecutorExecuteStreamRPCTrack 验证 executor.execute_stream 经 handleMethod 的 RPC 往返。
-// 重点：StreamEmit 收到的是裸 JSON chunk（无 "data: " 前缀）。
 func TestExecutorExecuteStreamRPCTrack(t *testing.T) {
+	t.Run("chat", func(t *testing.T) { checkStreamFrames(t, "/v1/chat/completions", false, false) })
+	t.Run("responses", func(t *testing.T) { checkStreamFrames(t, "/v1/responses", false, false) })
+	t.Run("responses-first-usage", func(t *testing.T) { checkStreamFrames(t, "/v1/responses", false, true) })
+	t.Run("claude", func(t *testing.T) { checkStreamFrames(t, "/v1/messages", true, false) })
+}
+
+func checkStreamFrames(t *testing.T, path string, framed, usageFirst bool) {
 	// 预注册模型映射。
 	defaultRegistry.Store("auth-u-test", map[string]string{
 		"workbuddy/stream-model": "stream-model",
@@ -132,6 +139,9 @@ func TestExecutorExecuteStreamRPCTrack(t *testing.T) {
 	// httptest upstream 返回 SSE 流。
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
+		if usageFirst {
+			fmt.Fprint(w, `data: {"id":"s1","choices":[],"usage":{"total_tokens":17}}`+"\n\n")
+		}
 		fmt.Fprint(w, "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"model\":\"stream-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n")
 		for i := 0; i < 20; i++ {
 			fmt.Fprintf(w, "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"model\":\"stream-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%d\"},\"finish_reason\":null}]}\n\n", i)
@@ -214,10 +224,22 @@ func TestExecutorExecuteStreamRPCTrack(t *testing.T) {
 
 	storageJSON := []byte(`{"auth":{"accessToken":"test-token","refreshToken":"rt","expiresAt":9999999999,"domain":"www.codebuddy.cn","realm":"cn"},"account":{"uid":"u-test","nickname":"tester"}}`)
 	payload := []byte(`{"model":"workbuddy/stream-model","messages":[{"role":"user","content":"hi"}],"stream":true}`)
-	rawReq, _ := json.Marshal(executorStreamRequestHelper("workbuddy", "auth-u-test", "workbuddy/stream-model", storageJSON, payload, "stream-001"))
+	req := executorStreamRequestHelper("workbuddy", "auth-u-test", "workbuddy/stream-model", storageJSON, payload, "stream-001")
+	req.Metadata = map[string]any{"request_path": path}
+	rawReq, _ := json.Marshal(req)
 	assertExecutorStreamReturnsBeforeCompletion(t, rawReq, streamFinished, sourceFinished)
 
+	for i, frame := range emittedChunks {
+		body, hasPrefix := strings.CutPrefix(frame, "data: ")
+		if hasPrefix != framed || !json.Valid([]byte(body)) {
+			t.Fatalf("path=%s frame=%q", path, frame)
+		}
+		emittedChunks[i] = body
+	}
 	assertAsyncStreamChunks(t, emittedChunks)
+	if usageFirst && (len(emittedChunks) != 24 || !strings.Contains(emittedChunks[0], `"id":"s1"`) || !strings.Contains(emittedChunks[0], `"choices":[]`) || strings.Contains(emittedChunks[0], `"usage"`) || !strings.Contains(emittedChunks[1], `"total_tokens":17`)) {
+		t.Fatalf("first usage frames=%q", emittedChunks[:min(2, len(emittedChunks))])
+	}
 	if got := streamCloseCount.Load(); got != 1 {
 		t.Fatalf("host stream close calls=%d, want 1", got)
 	}

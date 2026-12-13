@@ -13,6 +13,10 @@ import "encoding/json"
 // 末帧 usage、finish_reason: stop）全部保留，语义零变化。
 // ref: 现网 wb3 抓包（全字段平铺）+ qoder chat_sse.go omitempty 约定。
 func NormalizeChunk(raw []byte, publicModel string) []byte {
+	return normalizeChunk(raw, publicModel, nil)
+}
+
+func normalizeChunk(raw []byte, publicModel string, filter *dsmlResidualFilter) []byte {
 	var obj map[string]any
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return raw
@@ -34,6 +38,12 @@ func NormalizeChunk(raw []byte, publicModel string) []byte {
 		}
 		delta, _ := c["delta"].(map[string]any)
 		stripEmptyDelta(delta)
+		if filter != nil {
+			filter.observeChoice(c, delta)
+		}
+	}
+	if filter != nil && filter.finish == "" && !frameWorthEmitting(obj) {
+		return nil
 	}
 	out, err := json.Marshal(obj)
 	if err != nil {

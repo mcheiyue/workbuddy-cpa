@@ -8,17 +8,27 @@ import (
 )
 
 // pumpStream 从上游 SSE 流逐帧读取，提取裸 JSON chunk，发给宿主。
-// 禁止预包 "data: "（CPA 宿主统一加 SSE 前缀）。
+// RPC 出口按客户端协议决定是否补 data: 前缀。
 //
 // E2 A3b：tool_calls 帧经 toolCallHold 缓存到 finish/[DONE] 决策点——
 // finish_reason=length 时剔除半截 arguments（ref truncation 语义），
 // 其余场景按 index 聚合后完整放行；EOF 无 [DONE] 随既有错误关闭丢弃缓存。
 // 无 tool_calls 的常见流走 bytes.Contains 快路径，行为与旧版逐帧直通一致。
 func pumpStream(cfg Config, authID string, streamID string, r io.Reader, publicModel string, retryAfterHeader string) *ExecError {
+	return pumpStreamWithTools(cfg, authID, streamID, r, publicModel, retryAfterHeader, false)
+}
+
+func pumpStreamWithTools(cfg Config, authID string, streamID string, r io.Reader, publicModel string, retryAfterHeader string, toolsEnabled bool) *ExecError {
 	br := bufio.NewReaderSize(r, 64*1024)
 	sawDone := false
 	sawData := false
 	hold := &toolCallHold{}
+	var filter *dsmlResidualFilter
+	if toolsEnabled {
+		filter = &dsmlResidualFilter{}
+	}
+	var terminalChunk []byte
+	var finishReason string
 	for {
 		line, err := br.ReadString('\n')
 		trimmed := strings.TrimRight(line, "\r\n")
@@ -26,6 +36,24 @@ func pumpStream(cfg Config, authID string, streamID string, r io.Reader, publicM
 			payload, done, ok := ParseSSELine(trimmed)
 			if done {
 				sawDone = true
+				if filter != nil {
+					if tail := filter.push("", true); tail != "" {
+						content := contentChunk(publicModel, tail)
+						filter.hasAnswer = filter.hasAnswer || strings.TrimSpace(tail) != ""
+						if execErr := hold.feed(cfg, streamID, publicModel, content); execErr != nil {
+							return execErr
+						}
+					}
+					if filter.removed && !filter.hasAnswer && !isExplicitIncompleteTerminal(finishReason) {
+						hold.reset()
+						return &ExecError{Kind: ErrStreamTruncated, Status: http.StatusBadGateway, Msg: errDSMLOnlyResponse.Error()}
+					}
+					if terminalChunk != nil {
+						if execErr := hold.feed(cfg, streamID, publicModel, terminalChunk); execErr != nil {
+							return execErr
+						}
+					}
+				}
 				if execErr := hold.flush(cfg, streamID, publicModel, false, nil); execErr != nil {
 					return execErr
 				}
@@ -41,7 +69,14 @@ func pumpStream(cfg Config, authID string, streamID string, r io.Reader, publicM
 					noteUsageJSON(cfg, authID, publicModel, []byte(payload))
 				}
 				// 规范化 chunk 全字段平台格式 + 注入公开 model ID。
-				chunk := NormalizeChunk([]byte(payload), publicModel)
+				chunk := normalizeChunk([]byte(payload), publicModel, filter)
+				if filter != nil && filter.finish != "" {
+					terminalChunk, finishReason, filter.finish = chunk, filter.finish, ""
+					continue
+				}
+				if chunk == nil {
+					continue
+				}
 				if execErr := hold.feed(cfg, streamID, publicModel, chunk); execErr != nil {
 					return execErr
 				}

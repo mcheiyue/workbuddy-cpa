@@ -107,7 +107,31 @@ func executorExecuteStream(ctx context.Context, req rpcExecutorRequest) (plugina
 	if err != nil {
 		return pluginapi.ExecutorStreamResponse{}, err
 	}
-	cfg.StreamEmit = hostStreamEmit
+	path, _ := req.Metadata["request_path"].(string)
+	firstResponse := path == "/v1/responses"
+	cfg.StreamEmit = func(streamID string, payload []byte) error {
+		// CPA v8.1.19 初始化 Responses 时会清空首帧用量，先用同一 ID 初始化。
+		if firstResponse {
+			firstResponse = false
+			var frame map[string]json.RawMessage
+			if json.Unmarshal(payload, &frame) == nil && frame["usage"] != nil {
+				delete(frame, "usage")
+				frame["choices"] = json.RawMessage(`[]`)
+				start, err := json.Marshal(frame)
+				if err != nil {
+					return err
+				}
+				if err := hostStreamEmit(streamID, start); err != nil {
+					return err
+				}
+			}
+		}
+		// CPA 的 Claude 转换器只接收 data: 行。
+		if path == "/v1/messages" {
+			payload = append([]byte("data: "), payload...)
+		}
+		return hostStreamEmit(streamID, payload)
+	}
 	cfg.StreamClose = hostStreamClose
 	execReq, err := buildExecuteRequest(req)
 	if err != nil {
@@ -208,7 +232,6 @@ func buildExecuteRequest(req rpcExecutorRequest) (wbexecutor.ExecuteRequest, err
 	}, nil
 }
 
-// hostStreamEmit 通过 CPA 宿主回调发送裸 JSON chunk（禁止 "data: " 前缀）。
 func hostStreamEmit(streamID string, payload []byte) error {
 	_, err := callHostJSON(pluginabi.MethodHostStreamEmit, map[string]any{
 		"stream_id": streamID,

@@ -69,7 +69,7 @@ func execute(ctx context.Context, cfg Config, req ExecuteRequest) ([]byte, *Exec
 // *ExecError，成功时返回原始 200 body。
 func postWithBody(ctx context.Context, cfg Config, req ExecuteRequest, body []byte) ([]byte, *ExecError) {
 	if cfg.StreamDoer != nil {
-		return postWithStreamBody(ctx, cfg, req, body)
+		return postWithStreamBody(ctx, cfg, req, body, requestHasTools(body))
 	}
 	resp, execErr := doUpstream(ctx, cfg, req, body)
 	if execErr != nil {
@@ -86,10 +86,10 @@ func postWithBody(ctx context.Context, cfg Config, req ExecuteRequest, body []by
 			RetryAfterSec: retryAfterFor(string(raw), resp.Header.Get("Retry-After"), time.Now()),
 			Restricted:    isAccountRestricted(string(raw))}
 	}
-	return decodeBufferedOrSSEBody(raw, resp.Header.Get("Retry-After"))
+	return decodeBufferedOrSSEBody(raw, resp.Header.Get("Retry-After"), requestHasTools(body))
 }
 
-func postWithStreamBody(ctx context.Context, cfg Config, req ExecuteRequest, body []byte) ([]byte, *ExecError) {
+func postWithStreamBody(ctx context.Context, cfg Config, req ExecuteRequest, body []byte, toolsEnabled bool) ([]byte, *ExecError) {
 	httpReq, reqErr := buildUpstreamRequest(ctx, req, body)
 	if reqErr != nil {
 		return nil, reqErr
@@ -123,14 +123,12 @@ func postWithStreamBody(ctx context.Context, cfg Config, req ExecuteRequest, bod
 			return nil, &ExecError{Kind: ErrTransport, Status: http.StatusBadGateway, Msg: "stream read error"}
 		}
 		raw = append([]byte{first}, raw...)
-		raw, execErr := decodeBufferedOrSSEBody(raw, handle.Headers.Get("Retry-After"))
-		return raw, execErr
+		return decodeBufferedOrSSEBody(raw, handle.Headers.Get("Retry-After"), toolsEnabled)
 	}
-	raw, execErr := aggregateBody(io.MultiReader(bytes.NewReader([]byte{first}), br), handle.Headers.Get("Retry-After"))
-	return raw, execErr
+	return aggregateBody(io.MultiReader(bytes.NewReader([]byte{first}), br), handle.Headers.Get("Retry-After"), toolsEnabled)
 }
 
-func decodeBufferedOrSSEBody(raw []byte, retryAfterHeader string) ([]byte, *ExecError) {
+func decodeBufferedOrSSEBody(raw []byte, retryAfterHeader string, toolsEnabled bool) ([]byte, *ExecError) {
 	var directJSON map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &directJSON); err == nil && directJSON != nil {
 		if bizErr := checkBusinessError(raw, retryAfterHeader); bizErr != nil {
@@ -138,11 +136,11 @@ func decodeBufferedOrSSEBody(raw []byte, retryAfterHeader string) ([]byte, *Exec
 		}
 		return raw, nil
 	}
-	return aggregateBody(bytes.NewReader(raw), retryAfterHeader)
+	return aggregateBody(bytes.NewReader(raw), retryAfterHeader, toolsEnabled)
 }
 
-func aggregateBody(source io.Reader, retryAfterHeader string) ([]byte, *ExecError) {
-	raw, err := Aggregate(source)
+func aggregateBody(source io.Reader, retryAfterHeader string, toolsEnabled bool) ([]byte, *ExecError) {
+	raw, err := aggregateWithTools(source, toolsEnabled)
 	if err == nil {
 		return raw, nil
 	}
@@ -153,7 +151,7 @@ func aggregateBody(source io.Reader, retryAfterHeader string) ([]byte, *ExecErro
 		}
 		return nil, execErr
 	}
-	if errors.Is(err, ErrMissingTerminal) {
+	if errors.Is(err, ErrMissingTerminal) || errors.Is(err, errDSMLOnlyResponse) {
 		return nil, &ExecError{Kind: ErrStreamTruncated, Status: http.StatusBadGateway, Msg: err.Error()}
 	}
 	if errors.Is(err, errEmptyStream) {
@@ -193,7 +191,7 @@ func readMeaningfulByte(br *bufio.Reader) (byte, error) {
 }
 
 // ExecuteStream 流式执行：经宿主 do_stream 桥直连上游 SSE，逐 chunk 转发裸
-// JSON（无 "data: " 前缀）。宿主负责包装 SSE（CPA 统一加 "data: " 前缀）。
+// JSON（无 "data: " 前缀）。宿主协议差异由 RPC 出口处理。
 // 与旧全缓冲路径的区别：不等上游连接终结（h2 流不 END_STREAM 时旧路径死锁），
 // 数据到齐 [DONE] 即收尾。
 // ExecuteStream 流式执行（B2 降权接线：入口 fail-fast，头部结果记成败）。
@@ -300,7 +298,7 @@ func streamWithBody(ctx context.Context, cfg Config, req ExecuteRequest, body []
 	if err := br.UnreadByte(); err != nil {
 		return &ExecError{Kind: ErrTransport, Status: http.StatusBadGateway, Msg: "stream read error"}
 	}
-	return pumpStream(cfg, req.AuthID, req.StreamID, br, req.PublicModelID, handle.Headers.Get("Retry-After"))
+	return pumpStreamWithTools(cfg, req.AuthID, req.StreamID, br, req.PublicModelID, handle.Headers.Get("Retry-After"), requestHasTools(body))
 }
 
 // CountTokens 估算 token 数（粗略按 4 字节/token）。
