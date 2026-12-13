@@ -13,7 +13,7 @@ const sessionDeadThreshold = 3
 const sessionDeadReason = "12153 session dead"
 
 // deadCounter 连续 12153 计次与禁用态（键 = authIndex）。
-// 进程内存态：重启清零；重登产生新 authIndex 即自然解禁（旧 index 上的禁用残留不影响新登录）。
+// 进程内存态：重启清零，同名重登在保存完成确认后清理。
 type deadCounter struct {
 	mu       sync.Mutex
 	fails    map[string]int    // authIndex → 连续 12153 次数
@@ -44,11 +44,18 @@ func (d *deadCounter) note(authID string) bool {
 }
 
 // clear 成功路径清计次（ref ClearSessionDead：成功证明 session 未死，误判有复活路径）。
-// 已禁用态不受影响——解禁只走重登换新 authIndex。
+// 已禁用态不受影响；重登恢复单独确认。
 func (d *deadCounter) clear(authID string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	delete(d.fails, authID)
+}
+
+func (d *deadCounter) recoverLogin(authID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.fails, authID)
+	delete(d.disabled, authID)
 }
 
 // isDisabled 报告账号是否已禁用。

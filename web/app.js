@@ -1146,9 +1146,15 @@
     var response = await authApi('/get-auth-status?state=' + encodeURIComponent(state.login.state));
     if (attempt !== state.login.attempt || !state.login.busy || state.login.epoch !== state.epoch) return;
     if (response.ok && response.data && response.data.status === 'ok') {
+      if (response.data.saved === false || response.data.adopted === false) {
+        loginError('凭据尚未完成保存或加载，请稍后重新登录');
+        return;
+      }
+      var completion = await api('/login-complete', { state: state.login.state });
+      if (attempt !== state.login.attempt || !state.login.busy || state.login.epoch !== state.epoch) return;
       stopLogin();
       closeLoginPanel();
-      toast('登录成功', 'ok');
+      toast(completion.ok ? '登录成功' : '登录已保存，但后台恢复确认失败，请重新登录后重试', completion.ok ? 'ok' : 'err');
       loadAccounts();
       loadModels();
       loadOverview();

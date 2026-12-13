@@ -29,6 +29,7 @@ func managementRegister() map[string]any {
 	return map[string]any{
 		"routes": []map[string]string{
 			{"method": http.MethodGet, "path": "/workbuddy/accounts"},
+			{"method": http.MethodPost, "path": "/workbuddy/login-complete"},
 			{"method": http.MethodGet, "path": "/workbuddy/models"},
 			{"method": http.MethodPost, "path": "/workbuddy/quota"},
 			{"method": http.MethodPost, "path": "/workbuddy/checkin"},
@@ -61,6 +62,12 @@ func managementHandle(raw []byte) ([]byte, error) {
 	}
 	path := managementPath(request.Path)
 	switch {
+	case path == "/workbuddy/login-complete" && request.Method == http.MethodPost:
+		resp, err := defaultManagementService.loginCompleteHandler(request.Body)
+		if err != nil {
+			return errorEnvelopeStatus("internal_error", err.Error(), 500), nil
+		}
+		return managementResponseEnvelope(resp)
 	case path == "/workbuddy/accounts" && request.Method == http.MethodGet:
 		resp, err := defaultManagementService.accountsHandler()
 		if err != nil {

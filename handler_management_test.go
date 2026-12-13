@@ -36,17 +36,23 @@ func TestManagementRegisterReturnsRoutesAndResources(t *testing.T) {
 	if err := json.Unmarshal(envelope.Result, &result); err != nil {
 		t.Fatal(err)
 	}
-	// 验证路由表：9 条 API 路由 + 1 条资源路由（+streak 为 C3 连登展示，+benefits 为权益查询/领取）
-	if len(result.Routes) != 10 {
-		t.Fatalf("routes count=%d, want 10", len(result.Routes))
+	if len(result.Routes) != 11 {
+		t.Fatalf("routes count=%d, want 11", len(result.Routes))
 	}
+	completion := false
 	for _, route := range result.Routes {
+		if route.Path == "/workbuddy/login-complete" && route.Method == http.MethodPost {
+			completion = true
+		}
 		if route.Method != http.MethodGet && route.Method != http.MethodPost {
 			t.Fatalf("route method=%q, want GET or POST", route.Method)
 		}
 		if len(route.Path) == 0 {
 			t.Fatal("route path is empty")
 		}
+	}
+	if !completion {
+		t.Fatal("missing saved-login confirmation route")
 	}
 	registered := make(map[string]struct{}, len(result.Resources))
 	menuCount := 0

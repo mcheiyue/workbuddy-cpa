@@ -69,7 +69,7 @@ func TestSessionDeadSuccessClearsCount(t *testing.T) {
 	}
 }
 
-// TestSessionDeadDisabledSurvivesClear 已禁用态不被 clear 消除（解禁只走重登换新 authIndex）。
+// TestSessionDeadDisabledSurvivesClear 普通成功只清计次，解禁须经重登完成确认。
 func TestSessionDeadDisabledSurvivesClear(t *testing.T) {
 	d := swapDeadCounter(t)
 	d.note("a")
@@ -84,7 +84,8 @@ func TestSessionDeadDisabledSurvivesClear(t *testing.T) {
 // TestRunCheckinSessionDeadDisablesAfterThree 挂起#4 主链路：签到 12153×3 → 禁用。
 func TestRunCheckinSessionDeadDisablesAfterThree(t *testing.T) {
 	swapDeadCounter(t)
-	ticker := &opsTicker{now: time.Now, hostHTTPFn: dead12153Client}
+	ticker := &opsTicker{now: time.Now, hostHTTPFn: dead12153Client,
+		callHostFn: savedCredentialHost(t, wbauth.Credential{AccessToken: "tok", Realm: wbauth.RealmCN})}
 	acct := accountInfo{authIndex: "dn1", callbackID: "dn1", realm: wbauth.RealmCN}
 	ticker.runCheckin(acct)
 	ticker.runCheckin(acct)
