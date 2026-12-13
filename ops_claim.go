@@ -101,14 +101,19 @@ func doGrowthJSON(client *http.Client, realm string, cred wbauth.Credential, met
 		return nil, fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode >= 400 {
-		return nil, &upstreamError{status: resp.StatusCode, msg: truncateStr(string(raw), 200)}
+		code, message := upstreamFailure(raw, cred)
+		return nil, &upstreamError{status: resp.StatusCode, code: code, msg: message}
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("parse failed: %w", err)
 	}
 	if env.Code != 0 {
-		return nil, &upstreamError{status: resp.StatusCode, code: env.Code, msg: env.Msg}
+		_, message := upstreamFailure(raw, cred)
+		if message == "upstream request failed" && env.Msg != "" {
+			message = sanitizeFailureText(env.Msg, cred, 120)
+		}
+		return nil, &upstreamError{status: resp.StatusCode, code: env.Code, msg: message}
 	}
 	return env.Data, nil
 }

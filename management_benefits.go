@@ -85,11 +85,18 @@ func (s *managementService) benefitsHandler(body []byte) (pluginapi.ManagementRe
 		row.UIDTail = uidTail(cred.UID)
 		if ck, cerr := queryCheckinActivity(client, row.Realm, cred); cerr == nil {
 			row.Checkin = ck
+		} else {
+			row.Error = quotaErrorMask(cerr)
 		}
 		for _, kind := range benefitKinds {
 			st, qerr := queryBenefit(client, row.Realm, cred, kind)
 			if qerr != nil {
-				row.Error = quotaErrorMask(qerr)
+				reason := quotaErrorMask(qerr)
+				if row.Error == "" {
+					row.Error = reason
+				} else {
+					row.Error = sanitizeFailureText(row.Error+"; "+reason, wbauth.Credential{}, 120)
+				}
 				continue
 			}
 			if kind == benefitGift {

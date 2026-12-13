@@ -118,6 +118,9 @@ func (s *managementService) checkinHandler(body []byte) (pluginapi.ManagementRes
 			Status:  status,
 			Message: fmtCheckinResult(status),
 		}
+		if checkErr != nil && status != "ALREADY" {
+			resp.Message += "：" + checkinErrorMask(checkErr)
+		}
 		if checkErr == nil || isAlreadyCheckin(checkErr) {
 			if remain, _, _, _, qerr := resourceSummary(client, realm, cred); qerr == nil {
 				resp.Remain = &remain

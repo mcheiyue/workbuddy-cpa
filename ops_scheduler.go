@@ -171,8 +171,8 @@ func (t *opsTicker) discoverAccounts() []accountInfo {
 func (t *opsTicker) finishTask(task, authID string, err error) {
 	entry := taskLogEntry{Ts: time.Now(), Task: task, AuthID: authID, OK: err == nil}
 	if err != nil {
-		entry.Err = err.Error()
-		log.Printf("[wbops] task=%s auth=%s err=%v", task, authID, err)
+		entry.Err = sanitizeFailureText(err.Error(), wbauth.Credential{}, 120)
+		log.Printf("[wbops] task=%s auth=%s err=%s", task, authID, entry.Err)
 	} else {
 		log.Printf("[wbops] task=%s auth=%s ok", task, authID)
 	}

@@ -89,15 +89,7 @@ func checkinStatus(err error) string {
 
 // checkinErrorMask 对签到错误脱敏。
 func checkinErrorMask(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := err.Error()
-	msg = tokenScrub(msg)
-	if len(msg) > 120 {
-		msg = msg[:120]
-	}
-	return msg
+	return quotaErrorMask(err)
 }
 
 // fmtCheckinResult 格式化签到结果消息。

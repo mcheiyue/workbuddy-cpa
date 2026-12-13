@@ -150,14 +150,6 @@ func asUpstreamError(err error, target **upstreamError) bool {
 	return false
 }
 
-// truncateStr 截断字符串。
-func truncateStr(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n]
-}
-
 // packageRemainUsed 聚合单套餐 remain/used/size（逐字对照 reference）。
 func packageRemainUsed(acct map[string]any) (remain, used, size int64) {
 	cycleSize := int64(jsonNumber(acct["CycleCapacitySize"]))
