@@ -130,12 +130,14 @@ func Poll(ctx context.Context, client *http.Client, baseURL, origin, realm, stat
 	cred := Credential{
 		AccessToken:  tok.AccessToken,
 		RefreshToken: tok.RefreshToken,
-		ExpiresAt:    time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix(),
 		Domain:       tok.Domain,
 		Realm:        ResolveRealm(realm, tok.Domain),
 		UID:          acct.UID,
 		EnterpriseID: acct.EnterpriseID,
 		Nickname:     acct.Nickname,
+	}
+	if tok.ExpiresIn > 0 {
+		cred.ExpiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
 	}
 	return PollResult{Credential: cred}, nil
 }

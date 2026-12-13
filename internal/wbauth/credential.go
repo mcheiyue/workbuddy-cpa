@@ -49,7 +49,7 @@ type storageJSON struct {
 	DeviceToken string `json:"device_token,omitempty"`
 }
 
-func (c *Credential) marshalStorage() []byte {
+func (c *Credential) storage() storageJSON {
 	var s storageJSON
 	s.Type = Provider // 顶层 type：宿主重启扫描按 metadata["type"] 识别 provider，缺它账号被丢（挂起#12）
 	s.Email = c.Nickname
@@ -66,7 +66,11 @@ func (c *Credential) marshalStorage() []byte {
 	s.Account.EnterpriseID = c.EnterpriseID
 	s.Account.Nickname = c.Nickname
 	s.DeviceToken = c.DeviceToken
-	raw, _ := json.Marshal(s)
+	return s
+}
+
+func (c *Credential) marshalStorage() []byte {
+	raw, _ := json.Marshal(c.storage())
 	return raw
 }
 
@@ -96,9 +100,13 @@ func refreshAfterFor(expiresAt int64) time.Time {
 }
 
 // authMetadata 是宿主读取 token/过期时间的唯一来源（宿主只把 Metadata 投影进 core Auth）。
-// 只投影 snake_case 单份；expires_at 仅在已知时写入——写 0 会被宿主解析成零值并判 token 不可用。
+// 嵌套自有字段必须同时投影，避免宿主合入旧文件后覆盖新登录；未知过期不写零值。
 func (c *Credential) authMetadata() map[string]any {
-	md := map[string]any{"access_token": c.AccessToken}
+	s := c.storage()
+	md := map[string]any{
+		"access_token": c.AccessToken, "auth": s.Auth, "account": s.Account,
+		"device_token": s.DeviceToken, "email": s.Email, "label": s.Label,
+	}
 	if c.RefreshToken != "" {
 		md["refresh_token"] = c.RefreshToken
 	}

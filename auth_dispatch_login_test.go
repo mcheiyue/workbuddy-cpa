@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -92,5 +93,64 @@ func TestHandleAuthLoginStart_DefaultCNRealm(t *testing.T) {
 	}
 	if got, _ := resp.Metadata["realm"].(string); got != "cn" {
 		t.Fatalf("Metadata.realm=%q, want cn", got)
+	}
+}
+
+func TestHandleAuthLoginPollOwnsUnknownExpiry(t *testing.T) {
+	for _, expiresIn := range []int64{3600, 0, -1} {
+		t.Run((time.Duration(expiresIn) * time.Second).String(), func(t *testing.T) {
+			oldCall, oldOps, oldPending := hostJSONCall, ops, pendingLogins
+			ops = &opsTicker{now: time.Now, listAccountsFn: func() []accountInfo { return nil }}
+			pendingLogins = newPendingLogins()
+			t.Cleanup(func() {
+				ops.stop()
+				hostJSONCall, ops, pendingLogins = oldCall, oldOps, oldPending
+			})
+			hostJSONCall = func(method string, input any) (json.RawMessage, error) {
+				if method != pluginabi.MethodHostHTTPDo {
+					t.Fatalf("unexpected host method %s", method)
+				}
+				var call struct{ Request pluginapi.HTTPRequest }
+				raw, err := json.Marshal(input)
+				if err != nil || json.Unmarshal(raw, &call) != nil {
+					t.Fatal("invalid HTTP callback request")
+				}
+				var data any = map[string]any{"accessToken": "new-access", "refreshToken": "new-refresh", "expiresIn": expiresIn}
+				if strings.Contains(call.Request.URL, "/login/account") {
+					data = map[string]string{"uid": "same-uid", "nickname": "new-name"}
+				}
+				body, err := json.Marshal(map[string]any{"code": 0, "data": data})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return json.Marshal(hostHTTPResponse{StatusCode: http.StatusOK, Body: body})
+			}
+			raw, err := json.Marshal(rpcAuthLoginPollRequest{AuthLoginPollRequest: pluginapi.AuthLoginPollRequest{State: "opaque-state"}, HostCallbackID: "local-callback"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := handleAuthLoginPoll(context.Background(), raw)
+			if err != nil || response.Status != pluginapi.AuthLoginStatusSuccess {
+				t.Fatalf("poll failed: %v", err)
+			}
+			var saved struct {
+				Auth struct {
+					ExpiresAt int64 `json:"expiresAt"`
+				} `json:"auth"`
+			}
+			if err := json.Unmarshal(response.Auth.StorageJSON, &saved); err != nil {
+				t.Fatal(err)
+			}
+			expiry, present := response.Auth.Metadata["expires_at"]
+			if !present {
+				t.Fatal("login must explicitly replace the old expiry")
+			}
+			if expiresIn <= 0 && (saved.Auth.ExpiresAt != 0 || expiry != nil || response.Auth.NextRefreshAfter.Year() != 9999) {
+				t.Fatal("missing upstream expiry must remain unknown instead of expiring immediately")
+			}
+			if expiresIn > 0 && (saved.Auth.ExpiresAt <= time.Now().Unix() || expiry == nil) {
+				t.Fatal("known login expiry was lost")
+			}
+		})
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/mcheiyue/workbuddy-cpa/internal/wbauth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -142,9 +143,15 @@ func handleAuthLoginPoll(ctx context.Context, raw []byte) (pluginapi.AuthLoginPo
 	}
 	// Start ops ticker now that an account exists.
 	EnsureOpsStarted()
+	pendingLogins.remember(req.State, poll.Credential, time.Now())
+	data := poll.Credential.AuthData("")
+	if poll.Credential.ExpiresAt <= 0 {
+		// expires_at 不在宿主旧元数据排除表中；新登录未知时阻止合回旧到期时间。
+		data.Metadata["expires_at"] = nil
+	}
 	return pluginapi.AuthLoginPollResponse{
 		Status: pluginapi.AuthLoginStatusSuccess,
-		Auth:   poll.Credential.AuthData(""),
+		Auth:   data,
 	}, nil
 }
 
