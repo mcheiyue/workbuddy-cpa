@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -125,6 +126,40 @@ func TestSchedulerPick_CreditsWeighted(t *testing.T) {
 	}
 	if counts["auth-low"] != 11 || counts["auth-high"] != 31 {
 		t.Fatalf("42 picks with remaining-credit weights 1:3 yielded %v, want low=11 high=31", counts)
+	}
+}
+
+func TestSchedulerPick_CapsQuotaWeightRatioAtThreeToOne(t *testing.T) {
+	s := testState(42)
+	defer restoreState()
+	s.setCredits("auth-a", 1000)
+	s.setCredits("auth-b", 100)
+	s.setCredits("auth-c", 100)
+	req := pluginapi.SchedulerPickRequest{Candidates: []pluginapi.SchedulerAuthCandidate{
+		{ID: "auth-a", Provider: pluginID},
+		{ID: "auth-b", Provider: pluginID},
+		{ID: "auth-c", Provider: pluginID},
+	}}
+	results := make(chan pluginapi.SchedulerPickResponse, 100)
+	var wg sync.WaitGroup
+	for i := range cap(results) {
+		wg.Go(func() {
+			r := req
+			r.Options.Metadata = map[string]any{"conversation_id": "session-" + strconv.Itoa(i)}
+			results <- schedulerPick(r)
+		})
+	}
+	wg.Wait()
+	close(results)
+	counts := map[string]int{}
+	for resp := range results {
+		if !resp.Handled {
+			t.Fatalf("expected handled pick, got %+v", resp)
+		}
+		counts[resp.AuthID]++
+	}
+	if counts["auth-a"] != 60 || counts["auth-b"] != 20 || counts["auth-c"] != 20 {
+		t.Fatalf("three-to-one capped weighted rotation=%v, want 60/20/20", counts)
 	}
 }
 

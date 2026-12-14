@@ -228,7 +228,7 @@ func TestSchedulerPick_RoundRobinAfterExpiredQuotaSnapshots(t *testing.T) {
 	installQuotaFixture(t, 1, 3)
 	fetchQuotaSnapshot(t, "auth-low")
 	fetchQuotaSnapshot(t, "auth-high")
-	state.now = func() time.Time { return now.Add(6 * time.Minute) }
+	state.now = func() time.Time { return now.Add(31 * time.Minute) }
 	candidates := []pluginapi.SchedulerAuthCandidate{
 		{ID: "auth-low", Provider: pluginID, Priority: 0},
 		{ID: "auth-high", Provider: pluginID, Priority: 0},
@@ -249,5 +249,25 @@ func TestSchedulerPick_RoundRobinAfterExpiredQuotaSnapshots(t *testing.T) {
 	}
 	if counts["auth-low"] != 21 || counts["auth-high"] != 21 {
 		t.Fatalf("42 picks with expired snapshots yielded %v, want equal distribution", counts)
+	}
+}
+
+func TestSchedulerSnapshotRemainsWeightedBeforeThirtyMinutes(t *testing.T) {
+	state := testState(42)
+	defer restoreState()
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	state.now = func() time.Time { return now }
+	state.setCredits("low", 1)
+	state.setCredits("high", 9)
+	candidates := []string{"low", "high"}
+	now = now.Add(29 * time.Minute)
+	if got := state.selectAuth(0, "", candidates, candidates); got != "high" {
+		t.Fatalf("29-minute snapshot selected %q, want weighted candidate high", got)
+	}
+	now = now.Add(time.Minute)
+	for range 4 {
+		if first, second := state.selectAuth(0, "", candidates, candidates), state.selectAuth(0, "", candidates, candidates); first != "low" || second != "high" {
+			t.Fatalf("30-minute snapshot selected %q/%q, want uniform fallback low/high", first, second)
+		}
 	}
 }

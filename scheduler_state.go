@@ -7,8 +7,10 @@ import (
 	"time"
 )
 
-// creditsTTL is how long a credits snapshot stays valid.
-const creditsTTL = 5 * time.Minute
+const (
+	creditsTTL          = 30 * time.Minute
+	maxQuotaWeightRatio = 3.0
+)
 
 // cooldownTTL is how long a model-scoped cooldown entry stays valid.
 const cooldownTTL = 10 * time.Minute
@@ -74,10 +76,11 @@ func (s *schedulerState) selectAuth(priority int, stickyKey string, availableIDs
 	}
 	key := rotationKey{priority: priority, candidateIDs: strings.Join(candidateIDs, "\x00")}
 	weights := make(map[string]float64, len(candidateIDs))
+	minWeight := math.MaxFloat64
 	now := s.clock()
 	for _, candidateID := range candidateIDs {
 		snapshot, ok := s.credits[candidateID]
-		if !ok || now.Sub(snapshot.obtained) > creditsTTL {
+		if !ok || now.Sub(snapshot.obtained) >= creditsTTL {
 			delete(s.weighted, key)
 			chosen := s.rotateAuth(key, candidateIDs)
 			if stickyKey != "" {
@@ -85,7 +88,12 @@ func (s *schedulerState) selectAuth(priority int, stickyKey string, availableIDs
 			}
 			return chosen
 		}
-		weights[candidateID] = math.Max(snapshot.credits, 0) + 0.1
+		weight := math.Max(snapshot.credits, 0) + 0.1
+		weights[candidateID] = weight
+		minWeight = math.Min(minWeight, weight)
+	}
+	for authID, weight := range weights {
+		weights[authID] = math.Min(weight, minWeight*maxQuotaWeightRatio)
 	}
 	chosen := s.weightedAuth(key, candidateIDs, weights)
 	if stickyKey != "" {
