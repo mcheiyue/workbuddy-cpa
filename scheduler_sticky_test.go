@@ -2,13 +2,16 @@ package main
 
 import (
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 func TestSchedulerPick_StickyRemainsWhenHigherPriorityAccountAppears(t *testing.T) {
-	testState(42)
+	state := testState(42)
 	defer restoreState()
+	now := time.Now()
+	state.now = func() time.Time { return now }
 	request := pluginapi.SchedulerPickRequest{
 		Model:   "gpt-5",
 		Options: pluginapi.SchedulerOptions{Headers: map[string][]string{"X-Conversation-ID": {"existing-session"}}},
@@ -23,9 +26,14 @@ func TestSchedulerPick_StickyRemainsWhenHigherPriorityAccountAppears(t *testing.
 	request.Candidates = append(request.Candidates, pluginapi.SchedulerAuthCandidate{
 		ID: "auth-high", Provider: pluginID, Priority: 10,
 	})
+	now = now.Add(20 * time.Minute)
 	second := schedulerPick(request)
 	if !second.Handled || second.AuthID != "auth-low" {
 		t.Fatalf("existing session moved when higher-priority account appeared: got %+v, want auth-low", second)
+	}
+	now = now.Add(11 * time.Minute)
+	if due, _ := state.dueActiveCreditsRefresh(); len(due) != 2 || !due["auth-high"] || !due["auth-low"] {
+		t.Fatalf("active quota group=%v, want top tier plus the active sticky account", due)
 	}
 }
 

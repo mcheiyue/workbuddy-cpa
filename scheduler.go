@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 
@@ -55,7 +56,15 @@ func schedulerPick(req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPickRe
 		candidateIDs = append(candidateIDs, candidate.ID)
 	}
 	key, _ := deriveStickyKey(req)
-	return pick(globalSchedulerState.selectAuth(priority, key, availableIDs, candidateIDs))
+	chosen := globalSchedulerState.selectAuth(priority, key, availableIDs, candidateIDs)
+	// 已有会话可能仍绑定在较低优先级，只有实际命中的账号才随最高组续期。
+	if !slices.Contains(candidateIDs, chosen) {
+		candidateIDs = append(candidateIDs, chosen)
+	}
+	if globalSchedulerState.markActive(candidateIDs) {
+		ops.requestQuotaRefresh()
+	}
+	return pick(chosen)
 }
 
 // usableCandidates filters to non-empty-ID candidates with usable status.

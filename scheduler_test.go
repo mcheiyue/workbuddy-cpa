@@ -2,10 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -161,6 +164,64 @@ func TestSchedulerPick_CapsQuotaWeightRatioAtThreeToOne(t *testing.T) {
 	if counts["auth-a"] != 60 || counts["auth-b"] != 20 || counts["auth-c"] != 20 {
 		t.Fatalf("three-to-one capped weighted rotation=%v, want 60/20/20", counts)
 	}
+}
+
+func TestSchedulerPickSignalsAsyncRefreshWhenSnapshotMissing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		previousOps, previousState, previousLedger := ops, globalSchedulerState, globalLedger
+		defer func() { ops, globalSchedulerState, globalLedger = previousOps, previousState, previousLedger }()
+		state := testState(42)
+		globalLedger = newCreditsLedger(ledgerCap)
+		gate := make(chan struct{})
+		requests := 0
+		ops = quotaRefreshFixture(func(w http.ResponseWriter, _ *http.Request) {
+			requests++
+			<-gate
+			w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CapacitySize":500,"CapacityRemain":321}]}}}}`))
+		})
+		ops.start()
+		defer ops.stop()
+		// 模拟首次会话与服务启动错开 37 秒，刷新按快照时间而非整点触发。
+		time.Sleep(37 * time.Second)
+		request := pluginapi.SchedulerPickRequest{Candidates: []pluginapi.SchedulerAuthCandidate{
+			{ID: "runtime-auth-id", Provider: pluginID, Priority: 10},
+			{ID: "standby", Provider: pluginID},
+		}}
+		picked := make(chan pluginapi.SchedulerPickResponse, 100)
+		for range cap(picked) {
+			go func() { picked <- schedulerPick(request) }()
+		}
+		synctest.Wait()
+		beforeRelease := len(picked)
+		close(gate)
+		synctest.Wait()
+		if beforeRelease != cap(picked) || requests != 1 {
+			t.Fatalf("picks before HTTP completed=%d requests=%d, want 100/1", beforeRelease, requests)
+		}
+		for range cap(picked) {
+			if resp := <-picked; !resp.Handled || resp.AuthID != "runtime-auth-id" {
+				t.Fatalf("pick=%+v, want top priority", resp)
+			}
+		}
+		if len(state.active) != 1 || state.credits["runtime-auth-id"].credits != 321 {
+			t.Fatalf("active=%v snapshots=%v", state.active, state.credits)
+		}
+		time.Sleep(15*time.Minute - time.Nanosecond)
+		synctest.Wait()
+		if requests != 1 {
+			t.Fatalf("early refresh: requests=%d", requests)
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if requests != 2 {
+			t.Fatalf("15-minute refresh: requests=%d, want 2", requests)
+		}
+		time.Sleep(15 * time.Minute)
+		synctest.Wait()
+		if requests != 2 || len(state.active) != 0 || len(globalLedger.snapshot()) != 0 {
+			t.Fatalf("idle group: requests=%d active=%v ledger=%v", requests, state.active, globalLedger.snapshot())
+		}
+	})
 }
 
 // (f) concurrent Pick smoke — 100 goroutines, no data race

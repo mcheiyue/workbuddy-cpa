@@ -8,8 +8,11 @@ import (
 )
 
 const (
-	creditsTTL          = 30 * time.Minute
-	maxQuotaWeightRatio = 3.0
+	creditsTTL             = 30 * time.Minute
+	creditsRefreshInterval = 15 * time.Minute
+	creditsDiscoveryRetry  = time.Minute
+	creditsActiveWindow    = 30 * time.Minute
+	maxQuotaWeightRatio    = 3.0
 )
 
 // cooldownTTL is how long a model-scoped cooldown entry stays valid.
@@ -27,6 +30,8 @@ type schedulerState struct {
 	sticky   *lruMap
 	last     map[rotationKey]string
 	weighted map[rotationKey]weightedRotation
+	active   map[string]time.Time
+	refresh  map[string]time.Time // 正在刷新或失败时允许下次尝试的时刻
 	now      func() time.Time
 }
 
@@ -52,6 +57,8 @@ func newSchedulerState() *schedulerState {
 		sticky:   newLRUMap(stickyMax),
 		last:     make(map[rotationKey]string),
 		weighted: make(map[rotationKey]weightedRotation),
+		active:   make(map[string]time.Time),
+		refresh:  make(map[string]time.Time),
 	}
 }
 
@@ -109,6 +116,65 @@ func (s *schedulerState) setCredits(authID string, credits float64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.credits[authID] = creditsSnapshot{credits: credits, obtained: s.clock()}
+	delete(s.refresh, authID)
+}
+
+func (s *schedulerState) finishCreditsRefresh(authID string, remain int64, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// 手动查询、签到或每日快照已写入时，旧的后台请求不能覆盖新结果。
+	if _, pending := s.refresh[authID]; !pending {
+		return
+	}
+	if err != nil {
+		s.refresh[authID] = s.clock().Add(creditsRefreshInterval)
+		return
+	}
+	s.credits[authID] = creditsSnapshot{credits: float64(remain), obtained: s.clock()}
+	delete(s.refresh, authID)
+}
+
+func (s *schedulerState) markActive(authIDs []string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.clock()
+	wake := false
+	for _, authID := range authIDs {
+		if _, seen := s.active[authID]; !seen {
+			wake = true
+		}
+		s.active[authID] = now
+	}
+	return wake
+}
+
+func (s *schedulerState) dueActiveCreditsRefresh() (map[string]bool, time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.clock()
+	wait := creditsActiveWindow
+	due := make(map[string]bool)
+	for authID, lastActive := range s.active {
+		activeFor := lastActive.Add(creditsActiveWindow).Sub(now)
+		if activeFor <= 0 {
+			delete(s.active, authID)
+			delete(s.refresh, authID)
+			continue
+		}
+		wait = min(wait, activeFor)
+		next, pending := s.refresh[authID]
+		if !pending {
+			next = s.credits[authID].obtained.Add(creditsRefreshInterval)
+		}
+		if next.After(now) {
+			wait = min(wait, next.Sub(now))
+			continue
+		}
+		// 单个 worker 串行领取，宿主暂不可用时短退避，真正发出查询后才按 15 分钟计。
+		s.refresh[authID] = now.Add(creditsDiscoveryRetry)
+		due[authID] = true
+	}
+	return due, wait
 }
 
 func (s *schedulerState) rotateAuth(key rotationKey, candidateIDs []string) string {

@@ -125,6 +125,37 @@ func TestStopOpsTicker_NeverStarted(t *testing.T) {
 	ops.stop() // must not panic
 }
 
+func TestOpsTickerRestartWaitsForOldWorkers(t *testing.T) {
+	ticker := &opsTicker{now: time.Now, listAccountsFn: func() []accountInfo { return nil }}
+	ticker.start()
+	oldStop := ticker.stopCh
+	// 固定一个尚未退出的旧任务，让新一轮启动与 stop 的等待阶段重叠。
+	ticker.wg.Add(1)
+	stopped := make(chan struct{})
+	go func() {
+		ticker.stop()
+		close(stopped)
+	}()
+	<-oldStop
+	restarted := make(chan struct{})
+	go func() {
+		ticker.start()
+		close(restarted)
+	}()
+	select {
+	case <-restarted:
+		t.Error("new worker generation started before the old one exited")
+	case <-time.After(50 * time.Millisecond):
+	}
+	ticker.wg.Done()
+	<-restarted
+	if !ticker.started || ticker.stopCh == oldStop {
+		t.Error("restart did not create a new worker generation")
+	}
+	ticker.stop()
+	<-stopped
+}
+
 // --- realm 分表：discover 收全部账号，scope 过滤在 buildWakes ---
 
 func TestDiscoverAccounts_IncludesBothRealms(t *testing.T) {

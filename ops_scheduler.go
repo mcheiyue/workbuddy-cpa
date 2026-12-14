@@ -17,11 +17,13 @@ import (
 
 // opsTicker manages per-account daily check-in tickers.
 type opsTicker struct {
+	lifecycle      sync.Mutex // 等旧任务退出后再换通道，等待期间不占用选号路径的 mu。
 	mu             sync.Mutex
 	started        bool
 	spawned        map[string]bool // authIndex → already-spawned loop
 	stopCh         chan struct{}
 	rescan         chan struct{}
+	quotaWake      chan struct{}
 	wg             sync.WaitGroup
 	now            func() time.Time
 	tickHook       func(authID string, err error)
@@ -43,6 +45,8 @@ var ops = &opsTicker{
 }
 
 func (t *opsTicker) start() {
+	t.lifecycle.Lock()
+	defer t.lifecycle.Unlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.started {
@@ -52,11 +56,15 @@ func (t *opsTicker) start() {
 	t.spawned = make(map[string]bool)
 	t.stopCh = make(chan struct{})
 	t.rescan = make(chan struct{}, 1)
-	t.wg.Add(1)
+	t.quotaWake = make(chan struct{}, 1)
+	t.wg.Add(2)
 	go t.run()
+	go t.runQuotaRefresh()
 }
 
 func (t *opsTicker) stop() {
+	t.lifecycle.Lock()
+	defer t.lifecycle.Unlock()
 	t.mu.Lock()
 	if !t.started {
 		t.mu.Unlock()
