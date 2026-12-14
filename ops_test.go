@@ -132,18 +132,18 @@ func TestDiscoverAccounts_IncludesBothRealms(t *testing.T) {
 		callHostFn: mockCallHost(t),
 	}
 	accounts := ticker.discoverAccounts()
-	byIndex := make(map[string]string, len(accounts))
+	byIndex := make(map[string]accountInfo, len(accounts))
 	for _, acct := range accounts {
-		byIndex[acct.authIndex] = acct.realm
+		byIndex[acct.authIndex] = acct
 	}
 	if len(accounts) != 2 {
 		t.Fatalf("accounts len=%d, want 2 (cn1+global1)", len(accounts))
 	}
-	if byIndex["cn1"] != wbauth.RealmCN {
-		t.Fatalf("cn1 realm=%q, want cn", byIndex["cn1"])
+	if byIndex["cn1"].realm != wbauth.RealmCN || byIndex["cn1"].authID != "workbuddy-cn_uid_123" {
+		t.Fatalf("cn1 realm=%q id=%q, want cn and stable AuthID", byIndex["cn1"].realm, byIndex["cn1"].authID)
 	}
-	if byIndex["global1"] != wbauth.RealmGlobal {
-		t.Fatalf("global1 realm=%q, want global", byIndex["global1"])
+	if byIndex["global1"].realm != wbauth.RealmGlobal || byIndex["global1"].authID != "workbuddy-global_uid_456" {
+		t.Fatalf("global1 realm=%q id=%q, want global and stable AuthID", byIndex["global1"].realm, byIndex["global1"].authID)
 	}
 }
 

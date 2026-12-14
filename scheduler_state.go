@@ -103,6 +103,9 @@ func (s *schedulerState) selectAuth(priority int, stickyKey string, availableIDs
 }
 
 func (s *schedulerState) setCredits(authID string, credits float64) {
+	if authID == "" {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.credits[authID] = creditsSnapshot{credits: credits, obtained: s.clock()}

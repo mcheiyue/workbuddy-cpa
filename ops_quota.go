@@ -26,11 +26,5 @@ func (t *opsTicker) runQuotaSnapshot(acct accountInfo) {
 		qErr = qerr
 		return
 	}
-	globalSchedulerState.setCredits(acct.authIndex, float64(remain))
-	globalLedger.append(ledgerEntry{
-		Ts:      t.now(),
-		AuthID:  acct.authIndex,
-		Balance: remain,
-		Source:  "ticker",
-	})
+	recordCreditsObservation(acct.authID, acct.authIndex, remain, "ticker", t.now())
 }

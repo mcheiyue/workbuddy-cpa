@@ -47,9 +47,18 @@ func (s *managementService) quotaRefreshHandler(body []byte) (pluginapi.Manageme
 		resp.Error = quotaErrorMask(fetchErr)
 	} else {
 		resp.Remain, resp.Used, resp.Size, resp.Packages = remain, used, size, packs
-		RecordManualLedger(request.AuthIndex, remain)
+		RecordManualLedger(s.authIDForIndex(request.AuthIndex, cred), request.AuthIndex, remain)
 	}
 	return jsonManagementResponse(http.StatusOK, resp)
+}
+
+func (s *managementService) authIDForIndex(authIndex string, cred wbauth.Credential) string {
+	raw, err := s.hostCall(pluginabi.MethodHostAuthGetRuntime, pluginapi.HostAuthGetRequest{AuthIndex: authIndex})
+	var result pluginapi.HostAuthGetRuntimeResponse
+	if err != nil || json.Unmarshal(raw, &result) != nil || result.Auth.AuthIndex != authIndex || !isWorkbuddyProvider(result.Auth) {
+		return credentialAuthID(cred)
+	}
+	return authIDForFile(result.Auth, cred)
 }
 
 // checkinHandler 处理 POST /workbuddy/checkin。
@@ -124,7 +133,7 @@ func (s *managementService) checkinHandler(body []byte) (pluginapi.ManagementRes
 		if checkErr == nil || isAlreadyCheckin(checkErr) {
 			if remain, _, _, _, qerr := resourceSummary(client, realm, cred); qerr == nil {
 				resp.Remain = &remain
-				RecordManualLedger(file.AuthIndex, remain)
+				RecordManualLedger(authIDForFile(file, cred), file.AuthIndex, remain)
 			}
 		}
 		results = append(results, resp)

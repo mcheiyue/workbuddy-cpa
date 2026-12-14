@@ -73,9 +73,7 @@ func TestRunCheckin_AlreadyIsNotErr(t *testing.T) {
 }
 
 func TestRunCheckin_StoresQuotaSnapshot(t *testing.T) {
-	previousState := globalSchedulerState
-	globalSchedulerState = newSchedulerState()
-	t.Cleanup(func() { globalSchedulerState = previousState })
+	isolateQuotaObservations(t)
 	ticker := &opsTicker{
 		now:        time.Now,
 		callHostFn: savedCredentialHost(t, wbauth.Credential{AccessToken: "test-token", Realm: wbauth.RealmCN}),
@@ -92,14 +90,16 @@ func TestRunCheckin_StoresQuotaSnapshot(t *testing.T) {
 	}
 	ticker.runCheckin(accountInfo{
 		authIndex:  "cn-snapshot",
+		authID:     "runtime-cn-snapshot",
 		callbackID: "cn-snapshot",
 		realm:      wbauth.RealmCN,
 		cred:       wbauth.Credential{AccessToken: "test-token"},
 	})
 	globalSchedulerState.mu.RLock()
-	snapshot, ok := globalSchedulerState.credits["cn-snapshot"]
+	snapshot, ok := globalSchedulerState.credits["runtime-cn-snapshot"]
+	_, wrongKey := globalSchedulerState.credits["cn-snapshot"]
 	globalSchedulerState.mu.RUnlock()
-	if !ok || snapshot.credits != 3000 {
-		t.Fatalf("scheduler snapshot=%+v, present=%v; want balance 3000", snapshot, ok)
+	if !ok || snapshot.credits != 3000 || wrongKey || len(globalLedger.snapshotByAuth("cn-snapshot")) != 1 {
+		t.Fatalf("scheduler snapshot=%+v, present=%v wrongKey=%v ledger=%v", snapshot, ok, wrongKey, globalLedger.snapshot())
 	}
 }

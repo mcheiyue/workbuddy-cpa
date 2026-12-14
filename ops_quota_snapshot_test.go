@@ -39,9 +39,7 @@ func TestBuildWakes_GlobalIncludesQuotaSnapshot(t *testing.T) {
 // TestRunQuotaSnapshot_RecordsLedgerTicker 快照成功后写 credits-ledger ticker 行
 // （auth_id/balance/source 三字段与 checkin 路径同款）；finishTask 记成功。
 func TestRunQuotaSnapshot_RecordsLedgerTicker(t *testing.T) {
-	previousState := globalSchedulerState
-	globalSchedulerState = newSchedulerState()
-	t.Cleanup(func() { globalSchedulerState = previousState })
+	isolateQuotaObservations(t)
 	client := &http.Client{Transport: &mockTransport{handler: func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"code":0,"msg":"","data":{"Response":{"Data":{"TotalDosage":10000,"Accounts":[{"PackageName":"P1","CapacitySize":5000,"CapacityRemain":3000,"CycleCapacitySize":5000,"CycleCapacityRemain":3000}]}}}}`))
@@ -64,6 +62,7 @@ func TestRunQuotaSnapshot_RecordsLedgerTicker(t *testing.T) {
 	before := len(globalLedger.snapshot())
 	ticker.runQuotaSnapshot(accountInfo{
 		authIndex:  "gq1",
+		authID:     "runtime-gq1",
 		callbackID: "gq1",
 		realm:      wbauth.RealmGlobal,
 		cred:       wbauth.Credential{AccessToken: "tok"},
@@ -80,15 +79,17 @@ func TestRunQuotaSnapshot_RecordsLedgerTicker(t *testing.T) {
 		t.Fatalf("last=%+v, want auth=gq1 bal=3000 src=ticker", last)
 	}
 	globalSchedulerState.mu.RLock()
-	quota, ok := globalSchedulerState.credits["gq1"]
+	quota, ok := globalSchedulerState.credits["runtime-gq1"]
+	_, wrongKey := globalSchedulerState.credits["gq1"]
 	globalSchedulerState.mu.RUnlock()
-	if !ok || quota.credits != 3000 {
-		t.Fatalf("scheduler snapshot=%+v, present=%v; want balance 3000", quota, ok)
+	if !ok || quota.credits != 3000 || wrongKey {
+		t.Fatalf("scheduler snapshot=%+v, present=%v, AuthIndex-keyed=%v; want AuthID runtime-gq1", quota, ok, wrongKey)
 	}
 }
 
 // TestRunQuotaSnapshot_UpstreamErrorNoLedger 上游失败：记 FAIL、不写 ledger（防脏快照）。
 func TestRunQuotaSnapshot_UpstreamErrorNoLedger(t *testing.T) {
+	isolateQuotaObservations(t)
 	client := &http.Client{Transport: &mockTransport{handler: func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		w.Write([]byte(`{"code":401,"msg":"unauthorized"}`))
@@ -103,6 +104,7 @@ func TestRunQuotaSnapshot_UpstreamErrorNoLedger(t *testing.T) {
 	before := len(globalLedger.snapshot())
 	ticker.runQuotaSnapshot(accountInfo{
 		authIndex:  "gq2",
+		authID:     "runtime-gq2",
 		callbackID: "gq2",
 		realm:      wbauth.RealmGlobal,
 		cred:       wbauth.Credential{AccessToken: "bad"},
@@ -110,7 +112,7 @@ func TestRunQuotaSnapshot_UpstreamErrorNoLedger(t *testing.T) {
 	if hookErr == nil {
 		t.Fatal("upstream 401 must record FAIL")
 	}
-	if len(globalLedger.snapshot()) != before {
-		t.Fatal("failed snapshot must not append ledger")
+	if len(globalLedger.snapshot()) != before || len(globalSchedulerState.credits) != 0 {
+		t.Fatal("failed snapshot must not append ledger or scheduler credits")
 	}
 }

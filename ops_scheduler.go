@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/mcheiyue/workbuddy-cpa/internal/wbauth"
+	"github.com/mcheiyue/workbuddy-cpa/internal/wbmodels"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -138,11 +140,17 @@ func (t *opsTicker) discoverAccounts() []accountInfo {
 	if t.listAccountsFn != nil {
 		return t.listAccountsFn()
 	}
-	callFn := t.callHostFn
-	if callFn == nil {
-		callFn = callHostJSON
+	var out []accountInfo
+	for _, f := range t.accountFiles() {
+		if acct, ok := t.readAccount(f); ok {
+			out = append(out, acct)
+		}
 	}
-	raw, err := callFn(pluginabi.MethodHostAuthList, nil)
+	return out
+}
+
+func (t *opsTicker) accountFiles() []pluginapi.HostAuthFileEntry {
+	raw, err := t.callHost(pluginabi.MethodHostAuthList, nil)
 	if err != nil {
 		return nil
 	}
@@ -152,40 +160,32 @@ func (t *opsTicker) discoverAccounts() []accountInfo {
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return nil
 	}
-	var out []accountInfo
-	for _, f := range result.Files {
-		if !isWorkbuddyProvider(f) || f.AuthIndex == "" {
-			continue
-		}
-		rawAuth, getErr := callFn(pluginabi.MethodHostAuthGet, pluginapi.HostAuthGetRequest{AuthIndex: f.AuthIndex})
-		if getErr != nil {
-			continue
-		}
-		var auth pluginapi.HostAuthGetResponse
-		if json.Unmarshal(rawAuth, &auth) != nil {
-			continue
-		}
-		var policy struct {
-			Disabled bool `json:"disabled"`
-		}
-		if json.Unmarshal(auth.JSON, &policy) != nil || policy.Disabled || f.Disabled {
-			continue
-		}
-		cred, perr := wbauth.Parse(auth.JSON)
-		if perr != nil || cred.AccessToken == "" {
-			continue
-		}
-		realm := wbauth.ResolveRealm(cred.Realm, cred.Domain)
-		out = append(out, accountInfo{
-			authIndex:  f.AuthIndex,
-			realm:      realm,
-			cred:       cred,
-			callbackID: f.AuthIndex,
-			fileName:   f.Name,
-			authID:     f.ID,
-		})
+	return result.Files
+}
+
+func (t *opsTicker) readAccount(f pluginapi.HostAuthFileEntry) (accountInfo, bool) {
+	if !isWorkbuddyProvider(f) || f.AuthIndex == "" || f.Disabled {
+		return accountInfo{}, false
 	}
-	return out
+	raw, err := t.authPhysicalJSON(f.AuthIndex)
+	var policy struct {
+		Disabled bool `json:"disabled"`
+	}
+	if err != nil || json.Unmarshal(raw, &policy) != nil || policy.Disabled {
+		return accountInfo{}, false
+	}
+	cred, err := wbauth.Parse(raw)
+	if err != nil || cred.AccessToken == "" {
+		return accountInfo{}, false
+	}
+	return accountInfo{
+		authIndex:  f.AuthIndex,
+		realm:      wbauth.ResolveRealm(cred.Realm, cred.Domain),
+		cred:       cred,
+		callbackID: f.AuthIndex,
+		fileName:   f.Name,
+		authID:     authIDForFile(f, cred),
+	}, true
 }
 
 // finishTask 记录单次运营任务结果：生产打 [wbops] 日志（docker logs cpa 可见），
@@ -250,13 +250,7 @@ func (t *opsTicker) runCheckin(acct accountInfo) {
 		deadSessions.clear(acct.authIndex) // 成功证明 session 未死，清计次
 		remain, _, _, _, qerr := resourceSummary(client, realm, cred)
 		if qerr == nil {
-			globalSchedulerState.setCredits(acct.authIndex, float64(remain))
-			globalLedger.append(ledgerEntry{
-				Ts:      t.now(),
-				AuthID:  acct.authIndex,
-				Balance: remain,
-				Source:  "ticker",
-			})
+			recordCreditsObservation(acct.authID, acct.authIndex, remain, "ticker", t.now())
 		}
 	}
 }
@@ -265,13 +259,37 @@ func isWorkbuddyProvider(f pluginapi.HostAuthFileEntry) bool {
 	return f.Provider == wbauth.Provider || f.Type == wbauth.Provider
 }
 
+func authIDForFile(file pluginapi.HostAuthFileEntry, cred wbauth.Credential) string {
+	if id := strings.TrimSpace(file.ID); id != "" {
+		return id
+	}
+	return credentialAuthID(cred)
+}
+
+func credentialAuthID(cred wbauth.Credential) string {
+	if strings.TrimSpace(cred.UID) == "" {
+		return ""
+	}
+	return wbmodels.AuthIDFromCredential(cred)
+}
+
 // RecordManualLedger records a credits observation from a manual quota fetch.
-func RecordManualLedger(authID string, balance int64) {
+func RecordManualLedger(authID, displayAuthIndex string, balance int64) {
+	recordCreditsObservation(authID, displayAuthIndex, balance, "manual", time.Now())
+}
+
+func recordCreditsObservation(authID, displayAuthIndex string, balance int64, source string, observedAt time.Time) {
+	if displayAuthIndex == "" {
+		displayAuthIndex = authID
+	}
+	if displayAuthIndex == "" {
+		return
+	}
 	globalSchedulerState.setCredits(authID, float64(balance))
 	globalLedger.append(ledgerEntry{
-		Ts:      time.Now(),
-		AuthID:  authID,
+		Ts:      observedAt,
+		AuthID:  displayAuthIndex,
 		Balance: balance,
-		Source:  "manual",
+		Source:  source,
 	})
 }

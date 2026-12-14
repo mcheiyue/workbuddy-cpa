@@ -53,13 +53,18 @@ func installQuotaFixture(t *testing.T, remains ...int64) {
 	t.Cleanup(func() { hostJSONCall, globalLedger = previousCall, previousLedger })
 }
 
-func fetchQuotaSnapshot(t *testing.T, authID string) float64 {
+func fetchQuotaSnapshot(t *testing.T, authID string, authIndex ...string) float64 {
 	t.Helper()
+	index := ""
+	if len(authIndex) != 0 {
+		index = authIndex[0]
+	}
 	cred := wbauth.Credential{AccessToken: "test-token", Realm: wbauth.RealmGlobal}
 	raw, err := json.Marshal(rpcQuotaFetchRequest{
 		QuotaFetchRequest: pluginapi.QuotaFetchRequest{
 			Provider:    pluginID,
 			AuthID:      authID,
+			AuthIndex:   index,
 			StorageJSON: cred.AuthData(authID + ".json").StorageJSON,
 		},
 		HostCallbackID: "quota-test",
@@ -93,6 +98,35 @@ func fetchQuotaSnapshot(t *testing.T, authID string) float64 {
 	}
 	t.Fatalf("quota fetch response omitted remaining credits: %s", response)
 	return 0
+}
+
+func TestQuotaFetchUsesAuthIDForSchedulingAndAuthIndexForLedger(t *testing.T) {
+	testState(42)
+	defer restoreState()
+	installQuotaFixture(t, 321)
+	if got := fetchQuotaSnapshot(t, "runtime-auth-id", "stable-auth-index"); got != 321 {
+		t.Fatalf("quota=%v, want 321", got)
+	}
+	globalSchedulerState.mu.RLock()
+	byID, hasID := globalSchedulerState.credits["runtime-auth-id"]
+	byIndex, hasIndex := globalSchedulerState.credits["stable-auth-index"]
+	globalSchedulerState.mu.RUnlock()
+	if !hasID || byID.credits != 321 || hasIndex {
+		t.Fatalf("scheduler snapshots by auth ID=%+v/%v auth index=%+v/%v", byID, hasID, byIndex, hasIndex)
+	}
+	entries := globalLedger.snapshotByAuth("stable-auth-index")
+	if len(entries) != 1 || entries[0].Balance != 321 {
+		t.Fatalf("ledger entries=%+v, want display index stable-auth-index", entries)
+	}
+}
+
+func TestQuotaFetchWithoutIdentifiersDoesNotCreateAnonymousBalance(t *testing.T) {
+	testState(42)
+	defer restoreState()
+	installQuotaFixture(t, 321)
+	if got := fetchQuotaSnapshot(t, ""); got != 321 || len(globalSchedulerState.credits) != 0 || len(globalLedger.snapshot()) != 0 {
+		t.Fatalf("anonymous quota: got=%v snapshots=%v ledger=%v", got, globalSchedulerState.credits, globalLedger.snapshot())
+	}
 }
 
 func TestSchedulerPick_RoundRobinAfterPartialQuotaSnapshot(t *testing.T) {

@@ -72,9 +72,11 @@ func handleQuotaFetch(raw []byte) ([]byte, error) {
 		fraction = float64(remain) / float64(size)
 	}
 	// Scheduler hook: store per-AuthID credits snapshot for weighted selection.
-	if aid := strings.TrimSpace(req.AuthID); aid != "" {
-		RecordManualLedger(aid, remain)
+	authID := strings.TrimSpace(req.AuthID)
+	if authID == "" {
+		authID = credentialAuthID(cred)
 	}
+	RecordManualLedger(authID, strings.TrimSpace(req.AuthIndex), remain)
 	return okEnvelope(pluginapi.QuotaFetchResponse{
 		Summary: []pluginapi.QuotaMetric{
 			{Key: "remain", Label: "剩余额度", Value: float64(remain), Unit: "积分"},

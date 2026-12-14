@@ -12,7 +12,7 @@ import (
 )
 
 // controlPlaneHostCall 构造管理面 hostCall mock：
-// 只放行 auth.list / auth.get；若收到 MethodHostHTTPDo（宿主 HTTP 桥）
+// 只放行 auth.list / auth.get / auth.get_runtime；若收到 MethodHostHTTPDo（宿主 HTTP 桥）
 // 即记录违规——控制面必须直连，后台无宿主分发回调，走桥必被拒。
 func controlPlaneHostCall(violations *[]string, filesJSON, credJSON []byte) func(string, any) (json.RawMessage, error) {
 	return func(method string, payload any) (json.RawMessage, error) {
@@ -22,6 +22,19 @@ func controlPlaneHostCall(violations *[]string, filesJSON, credJSON []byte) func
 			return nil, errHostCallbackNotOpen
 		case pluginabi.MethodHostAuthList:
 			return filesJSON, nil
+		case pluginabi.MethodHostAuthGetRuntime:
+			var result struct {
+				Files []pluginapi.HostAuthFileEntry `json:"files"`
+			}
+			if err := json.Unmarshal(filesJSON, &result); err != nil {
+				return nil, err
+			}
+			for _, file := range result.Files {
+				if file.AuthIndex == payload.(pluginapi.HostAuthGetRequest).AuthIndex {
+					return json.Marshal(pluginapi.HostAuthGetRuntimeResponse{Auth: file})
+				}
+			}
+			return nil, errUnexpectedMethod
 		case pluginabi.MethodHostAuthGet:
 			return json.Marshal(pluginapi.HostAuthGetResponse{AuthIndex: "cn1", JSON: credJSON})
 		default:
@@ -53,15 +66,28 @@ func controlTestCredential() []byte {
 	return raw
 }
 
+func isolateQuotaObservations(t *testing.T) {
+	t.Helper()
+	previousState, previousLedger := globalSchedulerState, globalLedger
+	globalSchedulerState = newSchedulerState()
+	globalLedger = newCreditsLedger(ledgerCap)
+	t.Cleanup(func() { globalSchedulerState, globalLedger = previousState, previousLedger })
+}
+
 // TestQuotaRefreshHandler_DirectNotHostBridged 控制面 quota 必须直连：
 // 宿主桥调用（MethodHostHTTPDo）是违规；真实配额经注入的直连 client 返回。
 func TestQuotaRefreshHandler_DirectNotHostBridged(t *testing.T) {
-	previousState := globalSchedulerState
-	globalSchedulerState = newSchedulerState()
-	t.Cleanup(func() { globalSchedulerState = previousState })
+	isolateQuotaObservations(t)
+	installQuotaFixture(t, 100)
 	var violations []string
+	host := controlPlaneHostCall(&violations, []byte(`{"files":[{"id":"runtime-auth-id","auth_index":"cn1","provider":"workbuddy"}]}`), controlTestCredential())
 	svc := &managementService{
-		hostCall: controlPlaneHostCall(&violations, nil, controlTestCredential()),
+		hostCall: func(method string, payload any) (json.RawMessage, error) {
+			if method == pluginabi.MethodHostAuthList {
+				t.Fatal("single quota refresh enumerated every account")
+			}
+			return host(method, payload)
+		},
 		newHTTPClient: func() (*http.Client, error) {
 			return &http.Client{Transport: &mockTransport{handler: func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
@@ -90,18 +116,34 @@ func TestQuotaRefreshHandler_DirectNotHostBridged(t *testing.T) {
 		t.Fatalf("control plane used host HTTP bridge: %v", violations)
 	}
 	globalSchedulerState.mu.RLock()
-	snapshot, ok := globalSchedulerState.credits["cn1"]
+	snapshot, ok := globalSchedulerState.credits["runtime-auth-id"]
+	_, wrongKey := globalSchedulerState.credits["cn1"]
 	globalSchedulerState.mu.RUnlock()
-	if !ok || snapshot.credits != 3000 {
-		t.Fatalf("quota refresh snapshot=%+v, present=%v; want balance 3000", snapshot, ok)
+	if !ok || snapshot.credits != 3000 || wrongKey {
+		t.Fatalf("quota refresh snapshot=%+v, present=%v, AuthIndex-keyed=%v; want AuthID runtime-auth-id", snapshot, ok, wrongKey)
+	}
+	if entries := globalLedger.snapshotByAuth("cn1"); len(entries) != 1 || entries[0].Balance != 3000 {
+		t.Fatalf("ledger entries=%+v, want original AuthIndex cn1", entries)
+	}
+	fetchQuotaSnapshot(t, "runtime-second", "cn2")
+	request := pluginapi.SchedulerPickRequest{Candidates: []pluginapi.SchedulerAuthCandidate{
+		{ID: "runtime-auth-id", Provider: pluginID}, {ID: "runtime-second", Provider: pluginID},
+	}}
+	counts := map[string]int{}
+	for range 40 {
+		counts[schedulerPick(request).AuthID]++
+	}
+	if counts["runtime-auth-id"] != 30 || counts["runtime-second"] != 10 {
+		t.Fatalf("management + quota.fetch distribution=%v, want 30/10", counts)
 	}
 }
 
 // TestCheckinHandler_DirectNotHostBridged 控制面签到必须直连。
 func TestCheckinHandler_DirectNotHostBridged(t *testing.T) {
+	isolateQuotaObservations(t)
 	var violations []string
 	files, _ := json.Marshal(map[string]any{
-		"files": []any{map[string]any{"auth_index": "cn1", "provider": "workbuddy", "name": "cn1"}},
+		"files": []any{map[string]any{"id": "runtime-cn1", "auth_index": "cn1", "provider": "workbuddy", "name": "cn1"}},
 	})
 	svc := &managementService{
 		hostCall: controlPlaneHostCall(&violations, files, controlTestCredential()),
@@ -133,6 +175,9 @@ func TestCheckinHandler_DirectNotHostBridged(t *testing.T) {
 	}
 	if len(payload.Results) != 1 || payload.Results[0].Status != "OK" {
 		t.Fatalf("checkin payload=%s (want one OK result)", resp.Body)
+	}
+	if len(globalSchedulerState.credits) != 1 || globalSchedulerState.credits["runtime-cn1"].credits != 3000 || len(globalLedger.snapshotByAuth("cn1")) != 1 {
+		t.Fatalf("checkin snapshots=%v ledger=%v", globalSchedulerState.credits, globalLedger.snapshot())
 	}
 	if len(violations) != 0 {
 		t.Fatalf("control plane used host HTTP bridge: %v", violations)
