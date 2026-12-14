@@ -173,12 +173,20 @@ func TestSchedulerPickSignalsAsyncRefreshWhenSnapshotMissing(t *testing.T) {
 		state := testState(42)
 		globalLedger = newCreditsLedger(ledgerCap)
 		gate := make(chan struct{})
+		var requestsMu sync.Mutex
 		requests := 0
 		ops = quotaRefreshFixture(func(w http.ResponseWriter, _ *http.Request) {
+			requestsMu.Lock()
 			requests++
+			requestsMu.Unlock()
 			<-gate
 			w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CapacitySize":500,"CapacityRemain":321}]}}}}`))
 		})
+		requestCount := func() int {
+			requestsMu.Lock()
+			defer requestsMu.Unlock()
+			return requests
+		}
 		ops.start()
 		defer ops.stop()
 		// 模拟首次会话与服务启动错开 37 秒，刷新按快照时间而非整点触发。
@@ -195,31 +203,38 @@ func TestSchedulerPickSignalsAsyncRefreshWhenSnapshotMissing(t *testing.T) {
 		beforeRelease := len(picked)
 		close(gate)
 		synctest.Wait()
-		if beforeRelease != cap(picked) || requests != 1 {
-			t.Fatalf("picks before HTTP completed=%d requests=%d, want 100/1", beforeRelease, requests)
+		if beforeRelease != cap(picked) || requestCount() != 1 {
+			t.Fatalf("picks before HTTP completed=%d requests=%d, want 100/1", beforeRelease, requestCount())
 		}
 		for range cap(picked) {
 			if resp := <-picked; !resp.Handled || resp.AuthID != "runtime-auth-id" {
 				t.Fatalf("pick=%+v, want top priority", resp)
 			}
 		}
-		if len(state.active) != 1 || state.credits["runtime-auth-id"].credits != 321 {
-			t.Fatalf("active=%v snapshots=%v", state.active, state.credits)
+		state.mu.RLock()
+		activeCount := len(state.active)
+		snapshot, hasSnapshot := state.credits["runtime-auth-id"]
+		state.mu.RUnlock()
+		if activeCount != 1 || !hasSnapshot || snapshot.credits != 321 {
+			t.Fatalf("active=%d snapshot=%+v", activeCount, snapshot)
 		}
 		time.Sleep(15*time.Minute - time.Nanosecond)
 		synctest.Wait()
-		if requests != 1 {
-			t.Fatalf("early refresh: requests=%d", requests)
+		if requestCount() != 1 {
+			t.Fatalf("early refresh: requests=%d", requestCount())
 		}
 		time.Sleep(time.Nanosecond)
 		synctest.Wait()
-		if requests != 2 {
-			t.Fatalf("15-minute refresh: requests=%d, want 2", requests)
+		if requestCount() != 2 {
+			t.Fatalf("15-minute refresh: requests=%d, want 2", requestCount())
 		}
 		time.Sleep(15 * time.Minute)
 		synctest.Wait()
-		if requests != 2 || len(state.active) != 0 || len(globalLedger.snapshot()) != 0 {
-			t.Fatalf("idle group: requests=%d active=%v ledger=%v", requests, state.active, globalLedger.snapshot())
+		state.mu.RLock()
+		activeCount = len(state.active)
+		state.mu.RUnlock()
+		if requestCount() != 2 || activeCount != 0 || len(globalLedger.snapshot()) != 0 {
+			t.Fatalf("idle group: requests=%d active=%d ledger=%v", requestCount(), activeCount, globalLedger.snapshot())
 		}
 	})
 }
