@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/mcheiyue/workbuddy-cpa/internal/wbauth"
+	"github.com/mcheiyue/workbuddy-cpa/internal/wbexecutor"
 )
 
 // --- billing 域/头回归（对照 reference BillingHeaders；CN 现同域 www.workbuddy.cn） ---
@@ -41,6 +42,14 @@ func TestDoBillingJSON_UsesBillingDomainAndHeaders(t *testing.T) {
 	}
 	if gotReq.Header.Get("X-User-Id") != "u-1" {
 		t.Fatalf("x-user-id=%q", gotReq.Header.Get("X-User-Id"))
+	}
+	chatReq, _ := http.NewRequest(http.MethodPost, "/", nil)
+	wbexecutor.BuildChatHeaders(chatReq, wbexecutor.Credential{UID: cred.UID}, "", "", "")
+	if got, want := gotReq.Header.Get("X-Machine-ID"), chatReq.Header.Get("X-Machine-ID"); got != want {
+		t.Fatalf("x-machine-id=%q, want chat header %q", got, want)
+	}
+	if got, want := gotReq.Header.Get("X-Session-ID"), chatReq.Header.Get("X-Session-ID"); got != want {
+		t.Fatalf("x-session-id=%q, want chat header %q", got, want)
 	}
 	if gotReq.Header.Get("X-Enterprise-Id") != "ent-1" || gotReq.Header.Get("X-Tenant-Id") != "ent-1" {
 		t.Fatalf("enterprise headers: %q/%q", gotReq.Header.Get("X-Enterprise-Id"), gotReq.Header.Get("X-Tenant-Id"))
@@ -83,5 +92,8 @@ func TestDoBillingJSON_GlobalHostAndLanguage(t *testing.T) {
 	}
 	if gotReq.Header.Get("X-User-Id") != "" {
 		t.Fatalf("x-user-id should be empty without uid, got %q", gotReq.Header.Get("X-User-Id"))
+	}
+	if gotReq.Header.Get("X-Machine-ID") != "" || gotReq.Header.Get("X-Session-ID") != "" {
+		t.Fatalf("stable account headers should be absent without uid: machine=%q session=%q", gotReq.Header.Get("X-Machine-ID"), gotReq.Header.Get("X-Session-ID"))
 	}
 }

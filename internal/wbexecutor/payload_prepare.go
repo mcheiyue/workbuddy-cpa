@@ -33,6 +33,7 @@ func PreparePayload(src []byte) []byte {
 	}
 	normalizeToolChoice(obj)
 	normalizeRoles(obj)
+	normalizeMessageContent(obj)
 	// E2 A3a：tool 结果紧跟 tool_calls + 孤儿清理（ref tool_pairing.go，11148 破序防）
 	if msgs, ok := obj["messages"].([]any); ok {
 		if repacked, changed := repackToolResultBlocks(msgs); changed {

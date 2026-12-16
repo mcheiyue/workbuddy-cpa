@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"github.com/mcheiyue/workbuddy-cpa/internal/wbauth"
+	"github.com/mcheiyue/workbuddy-cpa/internal/wbexecutor"
 )
 
 // billingUA 逐字对照 reference headers.go（client_name != SaaS 的默认 billing UA）。
@@ -41,6 +42,8 @@ func doBillingJSON(client *http.Client, realm string, cred wbauth.Credential, me
 	req.Header.Set("User-Agent", billingUA)
 	if cred.UID != "" {
 		req.Header.Set("X-User-Id", cred.UID)
+		req.Header.Set("X-Machine-ID", wbexecutor.AccountStableID(cred.UID, "machine"))
+		req.Header.Set("X-Session-ID", wbexecutor.AccountStableID(cred.UID, "session"))
 	}
 	if cred.EnterpriseID != "" {
 		req.Header.Set("X-Enterprise-Id", cred.EnterpriseID)

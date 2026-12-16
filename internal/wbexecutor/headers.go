@@ -140,6 +140,11 @@ func deriveAccountStableID(uid, purpose string) string {
 	return h[0:8] + "-" + h[8:12] + "-4" + h[13:16] + "-8" + h[17:20] + "-" + h[20:32]
 }
 
+// AccountStableID exposes the chat identity derivation to billing requests.
+func AccountStableID(uid, purpose string) string {
+	return deriveAccountStableID(uid, purpose)
+}
+
 // newMessageID 生成 32 位 hex 消息 ID（对齐 ref: session.NewMessageID 语义）。
 func newMessageID() string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("msg-%d", time.Now().UnixNano())))

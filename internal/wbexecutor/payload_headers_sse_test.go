@@ -1,6 +1,7 @@
 package wbexecutor_test
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -64,6 +65,48 @@ func TestPreparePayload_DeveloperRole(t *testing.T) {
 	role := obj["messages"].([]any)[0].(map[string]any)["role"]
 	if role != "system" {
 		t.Fatalf("developer not normalized: %v", role)
+	}
+}
+
+func TestPreparePayload_PreservesTextAndImageParts(t *testing.T) {
+	obj := mustPrepare(t, `{"model":"m","messages":[{"role":"system","content":[{"type":"text","text":"hello"},{"type":"image_url","image_url":{"url":"https://example.test/a.png"}}]}]}`)
+	parts := obj["messages"].([]any)[0].(map[string]any)["content"].([]any)
+	if len(parts) != 2 {
+		t.Fatalf("parts=%d, want 2", len(parts))
+	}
+	if parts[0].(map[string]any)["text"] != "hello" || parts[1].(map[string]any)["image_url"].(map[string]any)["url"] != "https://example.test/a.png" {
+		t.Fatalf("supported parts changed: %#v", parts)
+	}
+}
+
+func TestPreparePayload_ReplacesUnsupportedContentWithoutRemoteFetch(t *testing.T) {
+	obj := mustPrepare(t, `{"model":"m","messages":[{"role":"system","content":[{"type":"file","file_url":"https://example.test/secret.txt"},{"type":"input_audio","data":"U0VDUkVU"},{"type":"document","source":{"type":"url","url":"https://example.test/secret.pdf"}},{"type":"unknown","payload":"SECRET"},"SECRET"]}]}`)
+	parts := obj["messages"].([]any)[0].(map[string]any)["content"].([]any)
+	if len(parts) != 5 {
+		t.Fatalf("parts=%d, want 5", len(parts))
+	}
+	for i, raw := range parts {
+		part := raw.(map[string]any)
+		if part["type"] != "text" || strings.Contains(part["text"].(string), "SECRET") || strings.Contains(part["text"].(string), "https://") {
+			t.Fatalf("part[%d]=%#v, want safe placeholder", i, part)
+		}
+	}
+}
+
+func TestPreparePayload_DecodesBoundedTextFileOnly(t *testing.T) {
+	encoded := base64.StdEncoding.EncodeToString([]byte("hello file"))
+	exactLimit := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 64<<10)))
+	tooLarge := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 64<<10+1)))
+	obj := mustPrepare(t, `{"model":"m","messages":[{"role":"system","content":[{"type":"input_file","filename":"notes.txt","file_data":"data:text/plain;base64,`+encoded+`"},{"type":"file","filename":"exact.txt","file_data":"data:text/plain;base64,`+exactLimit+`"},{"type":"file","filename":"large.txt","file_data":"data:text/plain;base64,`+tooLarge+`"}]}]}`)
+	parts := obj["messages"].([]any)[0].(map[string]any)["content"].([]any)
+	if got := parts[0].(map[string]any)["text"]; got != "hello file" {
+		t.Fatalf("decoded text=%#v, want hello file", got)
+	}
+	if got := parts[1].(map[string]any)["text"].(string); len(got) != 64<<10 {
+		t.Fatalf("exact-limit text length=%d, want %d", len(got), 64<<10)
+	}
+	if got := parts[2].(map[string]any)["text"].(string); !strings.Contains(got, "Unsupported") {
+		t.Fatalf("oversized text file should be omitted safely: %#v", parts[2])
 	}
 }
 
