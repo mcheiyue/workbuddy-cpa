@@ -2,7 +2,7 @@
   'use strict';
 
   var API = '/v0/management/workbuddy';
-  var AUTH_BASE = '/v0/management';
+  var AUTH_BASE = '/v8/management';
   var KEY_STORAGE = 'wb_mgmt_key';
   var THEME_STORAGE = 'workbuddy.ui.theme';
   var VIEWS = ['overview', 'accounts', 'quota', 'models', 'records', 'settings'];
@@ -163,7 +163,7 @@
   }
 
   function authDelete(name) {
-    return request(AUTH_BASE, '/auth-files?name=' + encodeURIComponent(name), { method: 'DELETE' });
+    return request(AUTH_BASE, '/credentials?name=' + encodeURIComponent(name), { method: 'DELETE' });
   }
 
   function toast(message, type) {
@@ -438,7 +438,7 @@
     try {
       for (var i = 0; i < writes.length; i++) {
         var write = writes[i];
-        var response = await authPatch('/auth-files/fields', write.body);
+        var response = await authPatch('/credentials/fields', write.body);
         if (epoch !== state.epoch) return;
         if (!response.ok) {
           var prefix = saved.length ? saved.join('、') + '已保存；' : '';
@@ -503,7 +503,7 @@
         if (mode === 'global') priority = account.realm === 'global' ? 10 : 0;
         else if (mode === 'cn') priority = account.realm === 'cn' ? 10 : 0;
         toast('正在写入优先级 ' + (i + 1) + '/' + accountList.length + '…', 'info');
-        var response = await authPatch('/auth-files/fields', { name: account.file, priority: priority });
+        var response = await authPatch('/credentials/fields', { name: account.file, priority: priority });
         if (response.ok) ok++;
       }
       toast('已更新 ' + ok + '/' + accountList.length + ' 个账号', ok === accountList.length ? 'ok' : 'err');
@@ -1117,7 +1117,7 @@
     $('loginError').hidden = true;
     $('loginProgress').hidden = true;
     var realm = $('loginRealm').value === 'global' ? 'global' : 'cn';
-    var response = await authApi('/workbuddy-auth-url?realm=' + encodeURIComponent(realm));
+    var response = await authApi('/oauth/auth-url?provider=workbuddy&realm=' + encodeURIComponent(realm));
     if (!state.login.busy || attempt !== state.login.attempt || epoch !== state.epoch) return;
     if (!response.ok) { loginError(response.error || '无法获取授权链接'); return; }
     var rawURL = response.data && response.data.url;
@@ -1143,7 +1143,7 @@
     var attempt = state.login.attempt;
     if (!state.login.busy || state.login.epoch !== epoch) return;
     if (Date.now() >= state.login.deadline) { loginError('授权等待超时（5 分钟），请重新开始'); return; }
-    var response = await authApi('/get-auth-status?state=' + encodeURIComponent(state.login.state));
+    var response = await authApi('/oauth/status?state=' + encodeURIComponent(state.login.state));
     if (attempt !== state.login.attempt || !state.login.busy || state.login.epoch !== state.epoch) return;
     if (response.ok && response.data && response.data.status === 'ok') {
       if (response.data.saved === false || response.data.adopted === false) {

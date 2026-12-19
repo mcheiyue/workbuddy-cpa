@@ -20,7 +20,7 @@ const webDir = path.join(root, 'web');
 const evidenceDir = path.join(here, 'evidence');
 const PREFIX = '/v0/resource/plugins/workbuddy/';
 const API = '/v0/management/workbuddy';
-const AUTH = '/v0/management';
+const AUTH = '/v8/management';
 const ONLY = process.env.ONLY || '';
 
 const pwSpecifier = process.env.PLAYWRIGHT_MODULE || 'playwright';
@@ -95,6 +95,7 @@ function resetMock() {
   mock.patchDelay = 0;
   mock.deleteDelay = 0;
   mock.auth = { url: 'https://auth.example.com/authorize?state=s1', state: 's1', status: 'pending', error: '', pollDelay: 0, urlDelay: 0 };
+  mock.oauthStarts = [];
   mock.patches = [];
   mock.deletes = [];
   mock.claims = [];
@@ -145,7 +146,7 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'GET' && (p === '/' || p === PREFIX)) return serveAsset(res, 'index.html');
   if (req.method === 'GET' && p.startsWith(PREFIX)) return serveAsset(res, p.slice(PREFIX.length));
-  if (!p.startsWith('/v0/management/')) return sendJSON(res, 404, { error: 'not found' });
+  if (!p.startsWith('/v0/management/') && !p.startsWith('/v8/management/')) return sendJSON(res, 404, { error: 'not found' });
 
   const key = bearer(req);
   mock.calls.push({ method: req.method, path: p, key });
@@ -229,13 +230,14 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  if (req.method === 'GET' && p === AUTH + '/workbuddy-auth-url') {
+  if (req.method === 'GET' && p === AUTH + '/oauth/auth-url') {
+    mock.oauthStarts.push(Object.fromEntries(url.searchParams.entries()));
     return setTimeout(() => {
       sendJSON(res, 200, { url: mock.auth.url, state: mock.auth.state });
       events.emit('reply', { type: 'auth-url' });
     }, mock.auth.urlDelay || 0);
   }
-  if (req.method === 'GET' && p === AUTH + '/get-auth-status') {
+  if (req.method === 'GET' && p === AUTH + '/oauth/status') {
     const count = ++mock.completed.oauthPolls;
     events.emit('oauth:poll', { count });
     const payload = { status: mock.auth.status };
@@ -246,7 +248,7 @@ const server = http.createServer(async (req, res) => {
     }, mock.auth.pollDelay);
   }
 
-  if (p === AUTH + '/auth-files/fields' && req.method === 'PATCH') {
+  if (p === AUTH + '/credentials/fields' && req.method === 'PATCH') {
     const body = await readBody(req);
     mock.patches.push(structuredClone(body));
     const respond = () => {
@@ -270,7 +272,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (p === AUTH + '/auth-files' && req.method === 'DELETE') {
+  if (p === AUTH + '/credentials' && req.method === 'DELETE') {
     const name = url.searchParams.get('name') || '';
     mock.deletes.push(name);
     const removed = mock.accounts.some((a) => a.file === name);
@@ -678,12 +680,12 @@ test('account editor: 同账号旧保存完成不得关闭重开的编辑面板'
   const heldReady = new Promise((resolve) => { heldReadyResolve = resolve; });
   let heldRoute = null;
   releaseHeld = () => heldRoute.continue();
-  await page.route('**' + AUTH + '/auth-files/fields', async (route) => {
+  await page.route('**' + AUTH + '/credentials/fields', async (route) => {
     if (route.request().method() !== 'PATCH') return route.continue();
     heldRoute = route;
     heldReadyResolve();
   });
-  const saved = page.waitForResponse((response) => response.url().endsWith('/auth-files/fields') && response.status() === 200, { timeout: 6000 });
+  const saved = page.waitForResponse((response) => response.url().endsWith('/credentials/fields') && response.status() === 200, { timeout: 6000 });
   await page.locator('#accountSave').click();
   await heldReady;
   await page.locator('#accountClose').click();
@@ -696,7 +698,7 @@ test('account editor: 同账号旧保存完成不得关闭重开的编辑面板'
   await page.waitForFunction(() => (document.querySelector('#toastRoot')?.textContent || '').includes('账号已更新'));
   assert(await page.evaluate(() => document.querySelector('#accountDialog').open) === true, '同账号旧保存完成关闭了重开的编辑面板');
   assert((await textOf(page, '#accountDialogTitle')).includes('8041'), '重开的同账号编辑面板应仍指向 p1');
-  await page.unroute('**' + AUTH + '/auth-files/fields');
+  await page.unroute('**' + AUTH + '/credentials/fields');
 });
 
 test('account editor: 保存期间的新草稿不得被旧提交结果丢弃', async page => {
@@ -711,12 +713,12 @@ test('account editor: 保存期间的新草稿不得被旧提交结果丢弃', a
   const heldReady = new Promise((resolve) => { heldReadyResolve = resolve; });
   let heldRoute = null;
   releaseHeld = () => heldRoute.continue();
-  await page.route('**' + AUTH + '/auth-files/fields', async (route) => {
+  await page.route('**' + AUTH + '/credentials/fields', async (route) => {
     if (route.request().method() !== 'PATCH') return route.continue();
     heldRoute = route;
     heldReadyResolve();
   });
-  const saved = page.waitForResponse((response) => response.url().endsWith('/auth-files/fields') && response.status() === 200, { timeout: 6000 });
+  const saved = page.waitForResponse((response) => response.url().endsWith('/credentials/fields') && response.status() === 200, { timeout: 6000 });
   await page.locator('#accountSave').click();
   await heldReady;
   await page.locator('#editNote').fill('保存期间新草稿');
@@ -726,7 +728,7 @@ test('account editor: 保存期间的新草稿不得被旧提交结果丢弃', a
   assert(await page.evaluate(() => document.querySelector('#accountDialog').open) === true, '保存完成后仍有新草稿时编辑面板应保持打开');
   assert((await valueOf(page, '#editNote')) === '保存期间新草稿', '保存完成不得覆盖保存期间输入的新草稿');
   assert(mock.accounts[0].note === '提交值', '服务端应只保存点击提交时的备注');
-  await page.unroute('**' + AUTH + '/auth-files/fields');
+  await page.unroute('**' + AUTH + '/credentials/fields');
 });
 
 test('account editor: 旧保存清理不得解锁新编辑面板的在途保存', async page => {
@@ -742,7 +744,7 @@ test('account editor: 旧保存清理不得解锁新编辑面板的在途保存'
   let newReadyResolve;
   const oldReady = new Promise((resolve) => { oldReadyResolve = resolve; });
   const newReady = new Promise((resolve) => { newReadyResolve = resolve; });
-  await page.route('**' + AUTH + '/auth-files/fields', async (route) => {
+  await page.route('**' + AUTH + '/credentials/fields', async (route) => {
     if (route.request().method() !== 'PATCH') return route.continue();
     if (route.request().postDataJSON().name === 'workbuddy-p1.json') {
       oldRoute = route;
@@ -769,7 +771,7 @@ test('account editor: 旧保存清理不得解锁新编辑面板的在途保存'
   assert(await valueOf(page, '#editNote') === '第二次提交', '旧保存结束不得改写新草稿');
   await newRoute.continue();
   await page.waitForFunction(() => !document.querySelector('#accountDialog').open && document.querySelector('[data-account="p2"] .identity-copy strong').textContent === '第二次提交');
-  await page.unroute('**' + AUTH + '/auth-files/fields');
+  await page.unroute('**' + AUTH + '/credentials/fields');
 });
 
 test('account editor: 保存后账号重绘把焦点放回已保存账号', async page => {
@@ -836,13 +838,13 @@ test('account editor: 同账号旧删除完成不得关闭重开的编辑面板'
   const heldReady = new Promise((resolve) => { heldReadyResolve = resolve; });
   let heldRoute = null;
   releaseHeld = () => heldRoute.continue();
-  await page.route('**' + AUTH + '/auth-files?name=*', async (route) => {
+  await page.route('**' + AUTH + '/credentials?name=*', async (route) => {
     if (route.request().method() !== 'DELETE') return route.continue();
     heldRoute = route;
     heldReadyResolve();
   });
   page.once('dialog', (dialog) => dialog.accept());
-  const deleted = page.waitForResponse((response) => response.url().includes('/auth-files?name=') && response.status() === 200, { timeout: 6000 });
+  const deleted = page.waitForResponse((response) => response.url().includes('/credentials?name=') && response.status() === 200, { timeout: 6000 });
   await page.locator('#accountDelete').click();
   await heldReady;
   await page.locator('#accountClose').click();
@@ -853,7 +855,7 @@ test('account editor: 同账号旧删除完成不得关闭重开的编辑面板'
   await page.waitForFunction(() => (document.querySelector('#toastRoot')?.textContent || '').includes('账号已删除'));
   assert(await page.evaluate(() => document.querySelector('#accountDialog').open) === true, '同账号旧删除完成关闭了重开的编辑面板');
   assert((await textOf(page, '#accountDialogTitle')).includes('8041'), '重开的同账号编辑面板应仍指向 p1');
-  await page.unroute('**' + AUTH + '/auth-files?name=*');
+  await page.unroute('**' + AUTH + '/credentials?name=*');
 });
 
 test('account editor: 旧删除完成不得关闭后开的编辑面板', async page => {
@@ -1218,6 +1220,7 @@ test('oauth: 成功刷新账号并关闭面板', async page => {
   await page.locator('#loginStart').click();
   await must(page, '#loginProgress:not([hidden])');
   assert((await textOf(page, '#loginMessage')).includes('等待'), '应显示等待授权状态');
+  assert(mock.oauthStarts.length === 1 && mock.oauthStarts[0].provider === 'workbuddy' && mock.oauthStarts[0].realm === 'global', 'v8 OAuth start 应发送 provider 与所选 realm: ' + JSON.stringify(mock.oauthStarts));
   const opened = await page.evaluate(() => window.__opened);
   assert(opened.length === 1 && opened[0] === mock.auth.url, '应以授权 URL 打开新窗口: ' + JSON.stringify(opened));
   assert(await page.locator('#loginManual').getAttribute('href') === mock.auth.url, '手动链接应指向授权地址');
@@ -1237,6 +1240,7 @@ test('oauth: 启动中关闭面板会放弃迟到结果', async page => {
   await page.locator('#loginStart').click();
   await page.locator('#loginClose').click();
   await reply;
+  assert(mock.oauthStarts.length === 1 && mock.oauthStarts[0].provider === 'workbuddy' && mock.oauthStarts[0].realm === 'cn', 'v8 OAuth start 应发送 WorkBuddy provider 与默认 CN realm: ' + JSON.stringify(mock.oauthStarts));
   assert(await page.locator('#loginDialog[open]').count() === 0, '关闭后登录面板应保持关闭');
   assert((await page.evaluate(() => window.__opened)).length === 0, '取消后不得再打开授权窗口');
   assert(await page.locator('#loginProgress').isHidden(), '取消后不得显示等待进度');
@@ -1330,7 +1334,7 @@ test('no auto actions: 切换视图不触发登录、签到、领取', async (pa
   await page.waitForFunction(() => document.querySelector('[data-view-panel="quota"]')?.hidden === false);
   await page.locator('#tasknav [data-view="records"]').click();
   await page.waitForFunction(() => document.querySelector('[data-view-panel="records"]')?.hidden === false);
-  const auto = mock.calls.filter((call) => /\/workbuddy-auth-url|\/checkin|\/benefits\/claim/.test(call.path));
+  const auto = mock.calls.filter((call) => /\/oauth\/auth-url|\/checkin|\/benefits\/claim/.test(call.path));
   assert(auto.length === 0, '视图切换不应自动登录/签到/领取: ' + JSON.stringify(auto));
   assert(mock.claims.length === 0, '不应自动领取权益');
 
