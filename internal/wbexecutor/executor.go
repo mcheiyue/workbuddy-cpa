@@ -81,7 +81,7 @@ func postWithBody(ctx context.Context, cfg Config, req ExecuteRequest, body []by
 		return nil, &ExecError{Kind: ErrTransport, Status: http.StatusBadGateway, Msg: "read body failed"}
 	}
 	if resp.StatusCode >= 400 {
-		kind := Classify(resp.StatusCode, string(raw))
+		kind := Classify(resp.StatusCode, string(raw), resp.Header)
 		return nil, &ExecError{Kind: kind, Status: resp.StatusCode, Msg: sanitizeMsg(truncateBody(raw)),
 			RetryAfterSec: retryAfterFor(string(raw), resp.Header.Get("Retry-After"), time.Now()),
 			Restricted:    isAccountRestricted(string(raw))}
@@ -104,7 +104,7 @@ func postWithStreamBody(ctx context.Context, cfg Config, req ExecuteRequest, bod
 	defer handle.Close()
 	if handle.StatusCode >= 400 {
 		raw := drainStream(handle)
-		kind := Classify(handle.StatusCode, string(raw))
+		kind := Classify(handle.StatusCode, string(raw), handle.Headers)
 		return nil, &ExecError{Kind: kind, Status: handle.StatusCode, Msg: sanitizeMsg(truncateBody(raw)),
 			RetryAfterSec: retryAfterFor(string(raw), handle.Headers.Get("Retry-After"), time.Now()),
 			Restricted:    isAccountRestricted(string(raw))}

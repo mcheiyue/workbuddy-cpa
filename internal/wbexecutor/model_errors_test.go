@@ -71,3 +71,49 @@ func TestDegrade_ModelErrorsDoNotCoolOtherModels(t *testing.T) {
 		})
 	}
 }
+
+func TestClassifyGatewayAuthIsNarrow(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   wbexecutor.ErrKind
+	}{
+		{"apisix 401", http.StatusUnauthorized, `<html><title>401 Authorization Required</title><hr>openresty Powered by APISIX</html>`, wbexecutor.ErrGatewayAuth},
+		{"openresty 403", http.StatusForbidden, `<html><body>openresty</body></html>`, wbexecutor.ErrGatewayAuth},
+		{"business session rejection wins", http.StatusUnauthorized, `{"code":12153,"msg":"Offline user session not found"}`, wbexecutor.ErrSessionDead},
+		{"ordinary json 401", http.StatusUnauthorized, `{"code":401,"msg":"unauthorized"}`, wbexecutor.ErrClient},
+		{"non-auth status with gateway text", http.StatusInternalServerError, `openresty`, wbexecutor.ErrServer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := wbexecutor.Classify(tc.status, tc.body); got != tc.want {
+				t.Fatalf("Classify(%d, %q) = %v, want %v", tc.status, tc.body, got, tc.want)
+			}
+		})
+	}
+	if got := wbexecutor.Classify(http.StatusUnauthorized, `<html>denied</html>`, http.Header{"Server": {"APISIX/3.9.1"}}); got != wbexecutor.ErrGatewayAuth {
+		t.Fatalf("Classify with APISIX Server header = %v, want %v", got, wbexecutor.ErrGatewayAuth)
+	}
+}
+
+func TestDegradeGatewayAuthDoesNotCoolAccount(t *testing.T) {
+	gate := wbexecutor.NewDegradeGate()
+	cfg := wbexecutor.Config{
+		Doer:    errDoer(http.StatusUnauthorized, `<html>openresty Powered by APISIX</html>`),
+		Degrade: gate,
+	}
+	for range 6 {
+		if _, err := wbexecutor.Execute(context.Background(), cfg, dummyReq("model-a")); err == nil {
+			t.Fatal("expected gateway auth error")
+		}
+	}
+
+	calls := 0
+	cfg.Doer = countingDoer(&calls)
+	if _, err := wbexecutor.Execute(context.Background(), cfg, dummyReq("model-a")); err != nil {
+		t.Fatalf("gateway auth opened a local cooldown: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("healthy retry reached upstream %d times, want 1", calls)
+	}
+}

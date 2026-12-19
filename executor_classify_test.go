@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -101,5 +102,25 @@ func TestErrorEnvelopeRetryCarriesRetryAfterSeconds(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"retry_after_seconds":120`) {
 		t.Fatalf("wire missing retry_after_seconds: %s", string(raw))
+	}
+}
+
+func TestClassifyExecutorGatewayAuthForwardsAsUnclassified502(t *testing.T) {
+	failure := classifyExecutorError(&wbexecutor.ExecError{
+		Kind:   wbexecutor.ErrGatewayAuth,
+		Status: http.StatusUnauthorized,
+		Msg:    `<html>openresty Powered by APISIX</html>`,
+	})
+	if failure.code != "unclassified_unauthorized" {
+		t.Fatalf("code = %q, want unclassified_unauthorized", failure.code)
+	}
+	if failure.status != http.StatusBadGateway {
+		t.Fatalf("status = %d, want %d", failure.status, http.StatusBadGateway)
+	}
+	if failure.message != "upstream gateway_auth" {
+		t.Fatalf("message = %q, want safe gateway summary", failure.message)
+	}
+	if strings.Contains(strings.ToLower(failure.message), "401") || strings.Contains(failure.message, "openresty") || strings.Contains(failure.message, "APISIX") {
+		t.Fatalf("message can retrigger auth handling or leak upstream body: %q", failure.message)
 	}
 }

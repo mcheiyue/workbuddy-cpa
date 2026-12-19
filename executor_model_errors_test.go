@@ -16,12 +16,15 @@ import (
 
 func TestExecutorModelErrorsKeepRPCSemantics(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		body string
-		code string
+		name       string
+		status     int
+		body       string
+		code       string
+		wantStatus int
 	}{
-		{"missing", `{"code":11102,"msg":"service info not found"}`, pluginabi.ErrorCodeRequestScoped},
-		{"unsupported", `{"code":11158,"msg":"not allowed for user type"}`, pluginabi.ErrorCodeModelNotFound},
+		{"missing", http.StatusBadRequest, `{"code":11102,"msg":"service info not found"}`, pluginabi.ErrorCodeRequestScoped, http.StatusBadRequest},
+		{"unsupported", http.StatusBadRequest, `{"code":11158,"msg":"not allowed for user type"}`, pluginabi.ErrorCodeModelNotFound, http.StatusBadRequest},
+		{"gateway auth", http.StatusUnauthorized, `<html><title>401 Authorization Required</title><hr>openresty Powered by APISIX</html>`, "unclassified_unauthorized", http.StatusBadGateway},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			oldCall, oldRegistry, oldGate := hostJSONCall, defaultRegistry, sharedDegradeGate
@@ -34,9 +37,9 @@ func TestExecutorModelErrorsKeepRPCSemantics(t *testing.T) {
 			hostJSONCall = func(method string, payload any) (json.RawMessage, error) {
 				switch method {
 				case pluginabi.MethodHostHTTPDo:
-					return json.Marshal(hostHTTPResponse{StatusCode: http.StatusBadRequest, Body: []byte(tc.body)})
+					return json.Marshal(hostHTTPResponse{StatusCode: tc.status, Body: []byte(tc.body)})
 				case pluginabi.MethodHostHTTPDoStream:
-					return json.Marshal(hostHTTPStreamResponse{StatusCode: http.StatusBadRequest, StreamID: "model-error-upstream"})
+					return json.Marshal(hostHTTPStreamResponse{StatusCode: tc.status, StreamID: "model-error-upstream"})
 				case pluginabi.MethodHostHTTPStreamRead:
 					return json.Marshal(hostHTTPStreamChunk{Payload: []byte(tc.body), Done: true})
 				case pluginabi.MethodHostHTTPStreamClose:
@@ -72,8 +75,8 @@ func TestExecutorModelErrorsKeepRPCSemantics(t *testing.T) {
 			if envelope.Error == nil || envelope.Error.Code != tc.code {
 				t.Fatalf("error = %+v, want code %q", envelope.Error, tc.code)
 			}
-			if envelope.Error.HTTPStatus != http.StatusBadRequest {
-				t.Errorf("http_status = %d, want %d", envelope.Error.HTTPStatus, http.StatusBadRequest)
+			if envelope.Error.HTTPStatus != tc.wantStatus {
+				t.Errorf("http_status = %d, want %d", envelope.Error.HTTPStatus, tc.wantStatus)
 			}
 			if saveCalls.Load() != 0 {
 				t.Fatalf("auth save calls = %d, want 0", saveCalls.Load())
@@ -84,13 +87,15 @@ func TestExecutorModelErrorsKeepRPCSemantics(t *testing.T) {
 
 func TestExecutorModelErrorStreamIncludesStructuredDetail(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		status int
-		body   string
-		code   string
+		name       string
+		status     int
+		body       string
+		code       string
+		wantStatus int
 	}{
-		{"missing", http.StatusNotFound, `{"code":14401,"msg":"model not found"}`, pluginabi.ErrorCodeRequestScoped},
-		{"unsupported", http.StatusForbidden, `{"error":{"code":"11158","message":"not allowed for user type"}}`, pluginabi.ErrorCodeModelNotFound},
+		{"missing", http.StatusNotFound, `{"code":14401,"msg":"model not found"}`, pluginabi.ErrorCodeRequestScoped, http.StatusNotFound},
+		{"unsupported", http.StatusForbidden, `{"error":{"code":"11158","message":"not allowed for user type"}}`, pluginabi.ErrorCodeModelNotFound, http.StatusForbidden},
+		{"gateway auth", http.StatusUnauthorized, `<html><title>401 Authorization Required</title><hr>openresty Powered by APISIX</html>`, "unclassified_unauthorized", http.StatusBadGateway},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			oldCall, oldRegistry, oldGate := hostJSONCall, defaultRegistry, sharedDegradeGate
@@ -156,8 +161,8 @@ func TestExecutorModelErrorStreamIncludesStructuredDetail(t *testing.T) {
 				if closeRequest.ErrorDetail == nil || closeRequest.ErrorDetail.Code != tc.code {
 					t.Fatalf("error_detail = %+v, want %q", closeRequest.ErrorDetail, tc.code)
 				}
-				if closeRequest.ErrorDetail.HTTPStatus != tc.status {
-					t.Errorf("http_status = %d, want %d", closeRequest.ErrorDetail.HTTPStatus, tc.status)
+				if closeRequest.ErrorDetail.HTTPStatus != tc.wantStatus {
+					t.Errorf("http_status = %d, want %d", closeRequest.ErrorDetail.HTTPStatus, tc.wantStatus)
 				}
 				if saveCalls.Load() != 0 {
 					t.Errorf("auth save calls = %d, want 0", saveCalls.Load())

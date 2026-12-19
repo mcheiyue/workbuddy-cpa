@@ -33,6 +33,7 @@ const (
 	ErrTransport                       // 无 HTTP 响应的传输层失败（连接/DNS/读写中断），不罚账号
 	ErrGlobalQueue                     // 6020 全局排队，与账号无关，不罚账号
 	ErrStreamTruncated
+	ErrGatewayAuth // APISIX/OpenResty 拒绝，无法确认是账号凭据失效
 )
 
 func (k ErrKind) String() string {
@@ -71,6 +72,8 @@ func (k ErrKind) String() string {
 		return "global_queue"
 	case ErrStreamTruncated:
 		return "stream_truncated"
+	case ErrGatewayAuth:
+		return "gateway_auth"
 	default:
 		return "none"
 	}
@@ -167,7 +170,7 @@ func isAccountRestricted(body string) bool {
 
 // Classify 按 HTTP 状态码 + body 判定错误分类。
 // 判定顺序对齐 workbuddy2api Classify（ref: client.go）。
-func Classify(status int, body string) ErrKind {
+func Classify(status int, body string, responseHeaders ...http.Header) ErrKind {
 	if kind := classifyModelError(status, body); kind != ErrNone {
 		return kind
 	}
@@ -191,6 +194,9 @@ func Classify(status int, body string) ErrKind {
 	// sessionDead / accountFault 先于通用限流判定。
 	if strings.Contains(body, "12153") || strings.Contains(body, "Offline user session not found") {
 		return ErrSessionDead
+	}
+	if isGatewayAuthResponse(status, body, responseHeaders...) {
+		return ErrGatewayAuth
 	}
 	// 11140 账号受限（request illegal / 账号异常行为被限制）与 14017 试用未激活均属
 	// 账号级故障：换号有用、冷却可挡。注意 11140 也承载模型级限流文案
@@ -249,6 +255,24 @@ func Classify(status int, body string) ErrKind {
 		return ErrClient
 	}
 	return ErrNone
+}
+
+func isGatewayAuthResponse(status int, body string, responseHeaders ...http.Header) bool {
+	if status != http.StatusUnauthorized && status != http.StatusForbidden {
+		return false
+	}
+	lower := strings.ToLower(body)
+	if strings.Contains(lower, "apisix") || strings.Contains(lower, "openresty") ||
+		(strings.Contains(lower, "authorization required") && strings.Contains(lower, "<html")) {
+		return true
+	}
+	for _, headers := range responseHeaders {
+		server := strings.ToLower(headers.Get("Server"))
+		if strings.Contains(server, "apisix") || strings.Contains(server, "openresty") {
+			return true
+		}
+	}
+	return false
 }
 
 func isPromptTooLongStatus(status int) bool {

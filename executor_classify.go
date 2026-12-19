@@ -10,6 +10,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 )
 
+const errorCodeUnclassifiedUnauthorized = "unclassified_unauthorized"
+
 // executorFailure 带结构化错误码的执行器错误。
 type executorFailure struct {
 	code    string
@@ -33,16 +35,23 @@ func classifyExecutorError(err error) *executorFailure {
 	var execErr *wbexecutor.ExecError
 	if errors.As(err, &execErr) {
 		code := execErr.Kind.String()
+		status := execErr.Status
+		message := execErr.Msg
 		switch execErr.Kind {
 		case wbexecutor.ErrGlobalQueue, wbexecutor.ErrModelMissing:
 			code = pluginabi.ErrorCodeRequestScoped
 		case wbexecutor.ErrModelBlocked:
 			code = pluginabi.ErrorCodeModelNotFound
+		case wbexecutor.ErrGatewayAuth:
+			code = errorCodeUnclassifiedUnauthorized
+			// CPA checks HTTP 401 before its error code and would refresh this auth.
+			status = http.StatusBadGateway
+			message = "upstream gateway_auth"
 		}
 		return &executorFailure{
 			code:       code,
-			message:    execErr.Msg,
-			status:     execErr.Status,
+			message:    message,
+			status:     status,
 			retryAfter: execErr.RetryAfterSec,
 			cause:      err,
 		}
