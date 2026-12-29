@@ -5,14 +5,15 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"strconv"
 	"time"
 )
 
 const (
-	defaultClientVersionCN     = "5.5.6"
-	defaultCliVersionCN        = "2.137.1"
-	defaultClientVersionGlobal = "5.9.4"
-	defaultCliVersionGlobal    = "2.165.0"
+	defaultClientVersionCN     = "5.13.2"
+	defaultCliVersionCN        = "2.185.0"
+	defaultClientVersionGlobal = "5.13.4"
+	defaultCliVersionGlobal    = "2.185.0"
 	chatCompletionsPath        = "/v2/chat/completions"
 	originRefererCN            = "https://www.workbuddy.cn"
 	originRefererGlobal        = "https://www.workbuddy.ai"
@@ -34,6 +35,15 @@ func BuildChatHeaders(req *http.Request, cred Credential, conversationID, messag
 	h.Set("User-Agent", userAgent)
 	h.Set("X-CodeBuddy-Request", "1")
 	h.Set("Accept-Language", acceptLanguage(cred.Realm))
+	h.Set("X-Client-Version", clientVersion)
+	h.Set("X-Client-Platform", "windows")
+	if cred.Realm == "global" {
+		h.Set("X-Client-Product", "workbuddy-ai")
+	} else {
+		h.Set("X-Client-Product", "WorkBuddy")
+	}
+	h.Set("X-Agent-Core", "agent-cli")
+	h.Set("X-Feature-Module", "local-task")
 	// Authorization: Bearer token 或 X-No-Authorization。
 	if cred.AccessToken != "" {
 		h.Set("Authorization", "Bearer "+cred.AccessToken)
@@ -96,6 +106,14 @@ func BuildChatHeaders(req *http.Request, cred Credential, conversationID, messag
 	}
 	h.Set("X-B3-SpanId", messageID[:16])
 	h.Set("X-B3-Sampled", "1")
+	// W3C baggage 与同请求的会话、请求和 trace 头保持一致。
+	h.Set("baggage", "buddyId=,buddyName="+
+		",workbuddy.prompt_request_id="+h.Get("X-Trace-ID")+
+		",workbuddy.client_send_time="+strconv.FormatInt(time.Now().UnixMilli(), 10)+
+		",codebuddy.session_id="+h.Get("X-Conversation-ID")+
+		",workbuddy.client_platform=pc"+
+		",codebuddy.conversation_request_id="+h.Get("X-Conversation-Request-ID")+
+		",x-agent-intent=craft")
 	// X-Machine-ID / X-Session-ID：按 uid 稳定派生。
 	if cred.UID != "" {
 		h.Set("X-Machine-ID", deriveAccountStableID(cred.UID, "machine"))
@@ -120,7 +138,7 @@ func acceptLanguage(realm string) string {
 func workBuddyIdentity(realm string) (string, string) {
 	client, cli, platform := defaultClientVersionCN, defaultCliVersionCN, "WorkBuddy"
 	if realm == "global" {
-		client, cli, platform = defaultClientVersionGlobal, defaultCliVersionGlobal, "workbuddy-ai"
+		client, cli, platform = defaultClientVersionGlobal, defaultCliVersionGlobal, "WorkBuddy"
 	}
 	return "WorkBuddy/" + client + " " + platform + "/" + client + " CLI/" + cli, client
 }

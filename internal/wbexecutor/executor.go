@@ -17,6 +17,9 @@ import (
 // 本地聚合后返回合法 chat.completion JSON。
 // Execute 非流式执行（B2 降权接线：入口 fail-fast，出口记成败）。
 func Execute(ctx context.Context, cfg Config, req ExecuteRequest) ([]byte, *ExecError) {
+	if e := cfg.Auth401Gate.enter(req.AuthID, req.Cred.AccessToken); e != nil {
+		return nil, e
+	}
 	if e := cfg.Degrade.enter(req.AuthID); e != nil {
 		return nil, e
 	}
@@ -38,7 +41,7 @@ func execute(ctx context.Context, cfg Config, req ExecuteRequest) ([]byte, *Exec
 		return nil, &ExecError{Kind: ErrClient, Status: http.StatusBadRequest,
 			Msg: fmt.Sprintf("model resolve failed: %s", sanitizeMsg(err.Error()))}
 	}
-	body := PreparePayload(req.Payload)
+	body := preparePayloadWithConversation(req.Payload, req.ConversationID)
 	// 替换 model 为内部 key。
 	body, err = setModel(body, internalModel, cfg.efforts(req.AuthID, req.PublicModelID))
 	if err != nil {
@@ -51,6 +54,12 @@ func execute(ctx context.Context, cfg Config, req ExecuteRequest) ([]byte, *Exec
 	// 内容/渠道拦截与账号无关（现网实证：同一请求连打 7 个账号全部 11128），换号
 	// 无用；改用中性提示词消掉 system 指纹后重试一次，并开降级窗供后续请求直用。
 	raw, execErr := postWithBody(ctx, cfg, req, body)
+	if isAfterToolsRefused(execErr) {
+		if repaired, ok := repairAfterTools(body); ok {
+			body = repaired
+			raw, execErr = postWithBody(ctx, cfg, req, body)
+		}
+	}
 	if execErr != nil && !neutralized && cfg.ContentDegrade != nil && degradeTriggerKind(execErr.Kind) {
 		cfg.ContentDegrade.Trigger()
 		raw, execErr = postWithBody(ctx, cfg, req, rewriteSystemNeutral(body))
@@ -68,6 +77,16 @@ func execute(ctx context.Context, cfg Config, req ExecuteRequest) ([]byte, *Exec
 // postWithBody 发一次非流式上游请求：HTTP 4xx/5xx 与 HTTP 200 内嵌业务错误都转成
 // *ExecError，成功时返回原始 200 body。
 func postWithBody(ctx context.Context, cfg Config, req ExecuteRequest, body []byte) ([]byte, *ExecError) {
+	out, execErr := postWithBodyOnce(ctx, cfg, req, body)
+	if execErr == nil || execErr.Status != http.StatusUnauthorized || execErr.Kind != ErrClient || cfg.Refresh == nil {
+		return out, execErr
+	}
+	return refreshAfterUnauthorized(ctx, cfg, &req, execErr, func() ([]byte, *ExecError) {
+		return postWithBodyOnce(ctx, cfg, req, body)
+	})
+}
+
+func postWithBodyOnce(ctx context.Context, cfg Config, req ExecuteRequest, body []byte) ([]byte, *ExecError) {
 	if cfg.StreamDoer != nil {
 		return postWithStreamBody(ctx, cfg, req, body, requestHasTools(body))
 	}
@@ -196,6 +215,9 @@ func readMeaningfulByte(br *bufio.Reader) (byte, error) {
 // 数据到齐 [DONE] 即收尾。
 // ExecuteStream 流式执行（B2 降权接线：入口 fail-fast，头部结果记成败）。
 func ExecuteStream(ctx context.Context, cfg Config, req ExecuteRequest) *ExecError {
+	if e := cfg.Auth401Gate.enter(req.AuthID, req.Cred.AccessToken); e != nil {
+		return e
+	}
 	if e := cfg.Degrade.enter(req.AuthID); e != nil {
 		return e
 	}
@@ -227,7 +249,7 @@ func executeStream(ctx context.Context, cfg Config, req ExecuteRequest) *ExecErr
 		return &ExecError{Kind: ErrClient, Status: http.StatusBadRequest,
 			Msg: fmt.Sprintf("model resolve failed: %s", sanitizeMsg(err.Error()))}
 	}
-	body := PreparePayload(req.Payload)
+	body := preparePayloadWithConversation(req.Payload, req.ConversationID)
 	body, err = setModel(body, internalModel, cfg.efforts(req.AuthID, req.PublicModelID))
 	if err != nil {
 		return &ExecError{Kind: ErrClient, Status: http.StatusBadRequest, Msg: "invalid payload"}
@@ -239,6 +261,12 @@ func executeStream(ctx context.Context, cfg Config, req ExecuteRequest) *ExecErr
 	}
 	var emitted bool
 	execErr := streamWithBody(ctx, cfg, req, body, &emitted)
+	if !emitted && isAfterToolsRefused(execErr) {
+		if repaired, ok := repairAfterTools(body); ok {
+			body = repaired
+			execErr = streamWithBody(ctx, cfg, req, body, &emitted)
+		}
+	}
 	if execErr != nil && !emitted && cfg.ContentDegrade != nil && degradeTriggerKind(execErr.Kind) && !neutralized {
 		cfg.ContentDegrade.Trigger()
 		emitted = false
@@ -249,6 +277,17 @@ func executeStream(ctx context.Context, cfg Config, req ExecuteRequest) *ExecErr
 
 // streamWithBody 以给定 body 完成一次上游流式请求（状态码/首字节判定 + pump）。
 func streamWithBody(ctx context.Context, cfg Config, req ExecuteRequest, body []byte, emitted *bool) *ExecError {
+	execErr := streamWithBodyOnce(ctx, cfg, req, body, emitted)
+	if execErr == nil || execErr.Status != http.StatusUnauthorized || execErr.Kind != ErrClient || cfg.Refresh == nil {
+		return execErr
+	}
+	_, retryErr := refreshAfterUnauthorized(ctx, cfg, &req, execErr, func() ([]byte, *ExecError) {
+		return nil, streamWithBodyOnce(ctx, cfg, req, body, emitted)
+	})
+	return retryErr
+}
+
+func streamWithBodyOnce(ctx context.Context, cfg Config, req ExecuteRequest, body []byte, emitted *bool) *ExecError {
 	streamEmit := cfg.StreamEmit
 	cfg.StreamEmit = func(streamID string, payload []byte) error {
 		if err := streamEmit(streamID, payload); err != nil {
@@ -292,13 +331,13 @@ func streamWithBody(ctx context.Context, cfg Config, req ExecuteRequest, body []
 			return bizErr
 		}
 		// JSON 但非业务错误：br 已耗尽，pumpStream 走 empty-stream 收尾（对齐旧路径）。
-		return pumpStream(cfg, req.AuthID, req.StreamID, br, req.PublicModelID, handle.Headers.Get("Retry-After"))
+		return pumpStreamWithContext(ctx, cfg, req.AuthID, req.StreamID, br, req.PublicModelID, handle.Headers.Get("Retry-After"), false)
 	}
 
 	if err := br.UnreadByte(); err != nil {
 		return &ExecError{Kind: ErrTransport, Status: http.StatusBadGateway, Msg: "stream read error"}
 	}
-	return pumpStreamWithTools(cfg, req.AuthID, req.StreamID, br, req.PublicModelID, handle.Headers.Get("Retry-After"), requestHasTools(body))
+	return pumpStreamWithContext(ctx, cfg, req.AuthID, req.StreamID, br, req.PublicModelID, handle.Headers.Get("Retry-After"), requestHasTools(body))
 }
 
 // CountTokens 估算 token 数（粗略按 4 字节/token）。
@@ -334,16 +373,15 @@ func doUpstream(ctx context.Context, cfg Config, req ExecuteRequest, body []byte
 
 // injectModel 在 JSON 中把 model 字段替换为公开 ID（响应侧）。
 func injectModel(raw []byte, publicModel string) []byte {
-	var obj map[string]any
-	if json.Unmarshal(raw, &obj) != nil {
-		return raw
+	return normalizeChatResponse(raw, publicModel)
+}
+
+func isAfterToolsRefused(err *ExecError) bool {
+	if err == nil || err.Kind != ErrClient || err.Status == http.StatusUnauthorized {
+		return false
 	}
-	obj["model"] = publicModel
-	out, err := json.Marshal(obj)
-	if err != nil {
-		return raw
-	}
-	return out
+	lower := strings.ToLower(err.Msg)
+	return hasBusinessCode(err.Msg, "11153") || strings.HasPrefix(lower, "code=11153 ") || strings.Contains(lower, "must end with a user message")
 }
 
 // checkBusinessError 检查 HTTP 200 body 是否内嵌业务错误（code 非 0）。

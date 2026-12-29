@@ -1,6 +1,9 @@
 package wbexecutor
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // NormalizeChunk 规范化上游 chunk 并注入公开 model ID，供 pumpStream 逐帧调用。
 //
@@ -54,6 +57,78 @@ func normalizeChunk(raw []byte, publicModel string, filter *dsmlResidualFilter) 
 
 // stripEmptyDelta 删除 delta 中语义等价于缺省的空值：空串、null、空数组。
 // 非空值（含 role、活跃 token、工具调用参数）一律保留。
+func normalizeChatResponse(raw []byte, publicModel string) []byte {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return raw
+	}
+	obj["model"] = publicModel
+	choices, _ := obj["choices"].([]any)
+	for _, rawChoice := range choices {
+		choice, _ := rawChoice.(map[string]any)
+		if choice == nil {
+			continue
+		}
+		message, _ := choice["message"].(map[string]any)
+		if message == nil {
+			continue
+		}
+		content, present := message["content"]
+		if !present || content == nil {
+			message["content"] = ""
+			continue
+		}
+		if parts, ok := content.([]any); ok && len(parts) == 0 {
+			message["content"] = ""
+		}
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// repairAfterTools inserts one empty assistant between a trailing tool result
+// and the following user message when the upstream explicitly rejects 11153.
+func repairAfterTools(body []byte) ([]byte, bool) {
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return nil, false
+	}
+	msgs, ok := obj["messages"].([]any)
+	if !ok || len(msgs) == 0 {
+		return nil, false
+	}
+	i := len(msgs) - 1
+	for i >= 0 {
+		message, _ := msgs[i].(map[string]any)
+		role, _ := message["role"].(string)
+		if !strings.EqualFold(strings.TrimSpace(role), "user") {
+			break
+		}
+		i--
+	}
+	if i == len(msgs)-1 || i < 0 {
+		return nil, false
+	}
+	last, _ := msgs[i].(map[string]any)
+	role, _ := last["role"].(string)
+	if !strings.EqualFold(strings.TrimSpace(role), "tool") {
+		return nil, false
+	}
+	out := make([]any, 0, len(msgs)+1)
+	out = append(out, msgs[:i+1]...)
+	out = append(out, map[string]any{"role": "assistant", "content": ""})
+	out = append(out, msgs[i+1:]...)
+	obj["messages"] = out
+	result, err := json.Marshal(obj)
+	if err != nil {
+		return nil, false
+	}
+	return result, true
+}
+
 func stripEmptyDelta(delta map[string]any) {
 	for k, v := range delta {
 		switch tv := v.(type) {

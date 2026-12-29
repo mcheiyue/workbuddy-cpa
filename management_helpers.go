@@ -43,10 +43,13 @@ type managementQuotaResp struct {
 
 // managementCheckinResp 签到响应。
 type managementCheckinResp struct {
-	UID     string `json:"uid,omitempty"`
-	Status  string `json:"status"`
-	Message string `json:"message,omitempty"`
-	Remain  *int64 `json:"remain,omitempty"`
+	UID        string `json:"uid,omitempty"`
+	Status     string `json:"status"`
+	Message    string `json:"message,omitempty"`
+	Code       *int64 `json:"code,omitempty"`
+	Remain     *int64 `json:"remain,omitempty"`
+	Credit     *int64 `json:"credit,omitempty"`
+	StreakDays *int64 `json:"streak_days,omitempty"`
 }
 
 // managementStreakResp 连登天数与领奖档位状态（C3 展示；脱敏无 token）。

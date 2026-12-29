@@ -150,6 +150,10 @@ func TestCheckinHandler_DirectNotHostBridged(t *testing.T) {
 		newHTTPClient: func() (*http.Client, error) {
 			return &http.Client{Transport: &mockTransport{handler: func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
+				if strings.Contains(r.URL.Path, "checkin-activity-status") {
+					w.Write([]byte(`{"code":0,"msg":"","data":{"active":true,"today_checked_in":false}}`))
+					return
+				}
 				if strings.Contains(r.URL.Path, "daily-checkin") {
 					w.Write([]byte(`{"code":0,"msg":"","data":{}}`))
 					return

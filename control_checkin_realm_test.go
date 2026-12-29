@@ -11,13 +11,9 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-// --- 手动签到 realm 门控（2026-10-15 修 D4 漏口） ---
-// 自动侧 global 不排 checkin（ref D4 防风控）；手动入口此前无门控会给
-// global 号打 daily-checkin 端点。本测锁：global 记 SKIP、零上游请求。
-
-// TestCheckinHandler_SkipGlobalRealm 手动全部签到时 global 跳过：
-// 上游 daily-checkin 只被 CN 触发；结果含 global 行 status=SKIP。
-func TestCheckinHandler_SkipGlobalRealm(t *testing.T) {
+// --- 手动签到 realm 路由 ---
+// CN 与 global 都通过 activity 门控后执行 daily-checkin；global 的 activity 保留路径回落。
+func TestCheckinHandler_ChecksInBothRealms(t *testing.T) {
 	files, _ := json.Marshal(map[string]any{
 		"files": []any{
 			map[string]any{"auth_index": "cn1", "provider": "workbuddy", "name": "cn1"},
@@ -40,7 +36,7 @@ func TestCheckinHandler_SkipGlobalRealm(t *testing.T) {
 		},
 		"account": map[string]any{"uid": "uid-gl", "nickname": "gl"},
 	})
-	var checkinHits []string
+	var checkinPaths []string
 	svc := &managementService{
 		hostCall: func(method string, payload any) (json.RawMessage, error) {
 			switch method {
@@ -60,8 +56,19 @@ func TestCheckinHandler_SkipGlobalRealm(t *testing.T) {
 		newHTTPClient: func() (*http.Client, error) {
 			return &http.Client{Transport: &mockTransport{handler: func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
+				if strings.Contains(r.URL.Path, "checkin-activity-status") {
+					checkinPaths = append(checkinPaths, r.Host+r.URL.Path)
+					if strings.Contains(r.Host, "workbuddy.ai") && r.URL.Path == "/billing/meter/checkin-activity-status" {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					w.Write([]byte(`{"code":0,"msg":"","data":{"active":true,"today_checked_in":false}}`))
+					return
+				}
 				if strings.Contains(r.URL.Path, "daily-checkin") {
-					checkinHits = append(checkinHits, r.Host+r.URL.Path)
+					checkinPaths = append(checkinPaths, r.Host+r.URL.Path)
+					w.Write([]byte(`{"code":0,"msg":"","data":{}}`))
+					return
 				}
 				w.Write([]byte(`{"code":0,"msg":"","data":{"Response":{"Data":{"TotalDosage":10000,"Accounts":[{"PackageName":"P1","CapacitySize":5000,"CapacityRemain":3000,"CycleCapacitySize":5000,"CycleCapacityRemain":3000}]}}}}`))
 			}}}, nil
@@ -86,24 +93,18 @@ func TestCheckinHandler_SkipGlobalRealm(t *testing.T) {
 	if len(payload.Results) != 2 {
 		t.Fatalf("results=%d, want 2 (cn+global rows both present)", len(payload.Results))
 	}
-	skips, oks := 0, 0
 	for _, r := range payload.Results {
-		switch r.Status {
-		case "SKIP":
-			skips++
-		case "OK":
-			oks++
+		if r.Status != "OK" {
+			t.Fatalf("statuses=%v, want both realms checked", payload.Results)
 		}
 	}
-	if skips != 1 || oks != 1 {
-		t.Fatalf("statuses=%v (skip=%d ok=%d), want one SKIP(global)+one OK(cn)", payload.Results, skips, oks)
-	}
-	for _, h := range checkinHits {
-		if strings.Contains(h, "workbuddy.ai") {
-			t.Fatalf("global must not hit daily-checkin upstream, got %s", h)
-		}
-	}
-	if len(checkinHits) == 0 {
-		t.Fatal("cn daily-checkin must hit upstream at least once")
+	if got, want := strings.Join(checkinPaths, "\n"), strings.Join([]string{
+		"www.workbuddy.cn/v2/billing/meter/checkin-activity-status",
+		"www.workbuddy.cn/v2/billing/meter/daily-checkin",
+		"www.workbuddy.ai/billing/meter/checkin-activity-status",
+		"www.workbuddy.ai/v2/billing/meter/checkin-activity-status",
+		"www.workbuddy.ai/billing/meter/daily-checkin",
+	}, "\n"); got != want {
+		t.Fatalf("checkin paths=%q, want %q", got, want)
 	}
 }

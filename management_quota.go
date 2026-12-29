@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/mcheiyue/workbuddy-cpa/internal/wbauth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -106,12 +107,12 @@ func (s *managementService) checkinHandler(body []byte) (pluginapi.ManagementRes
 			continue
 		}
 		realm := wbauth.ResolveRealm(cred.Realm, cred.Domain)
-		// D4 同款门控：global 无签到体系，手动入口也不得打 daily-checkin（防风控）。
-		if realm == wbauth.RealmGlobal {
+		if blocked, ok := checkinSecurityBlockFor(file.AuthIndex); ok {
 			results = append(results, managementCheckinResp{
 				UID:     uidTail(cred.UID),
-				Status:  "SKIP",
-				Message: fmtCheckinResult("SKIP"),
+				Status:  "FAIL",
+				Message: blocked.Message,
+				Code:    blocked.Code,
 			})
 			continue
 		}
@@ -120,17 +121,28 @@ func (s *managementService) checkinHandler(body []byte) (pluginapi.ManagementRes
 			results = append(results, managementCheckinResp{UID: file.AuthIndex, Status: "FAIL", Message: "host unavailable"})
 			continue
 		}
-		checkErr := doCheckin(client, realm, cred)
-		status := checkinStatus(checkErr)
+		result := doCheckinResult(client, realm, cred)
+		if result.SecurityBlocked {
+			rememberCheckinSecurityBlockAt(file.AuthIndex, result, time.Now())
+		}
+		status := mapCheckinManagementStatus(result.Status)
 		resp := managementCheckinResp{
-			UID:     uidTail(cred.UID),
-			Status:  status,
-			Message: fmtCheckinResult(status),
+			UID:        uidTail(cred.UID),
+			Status:     status,
+			Message:    fmtCheckinResult(status),
+			Code:       result.Code,
+			Credit:     result.Credit,
+			StreakDays: result.StreakDays,
 		}
-		if checkErr != nil && status != "ALREADY" {
-			resp.Message += "：" + checkinErrorMask(checkErr)
+		if result.Message != "" {
+			if result.Status == "already" {
+				// ALREADY 必须保留上游原文，不伪造积分或替换为固定文案。
+				resp.Message = result.Message
+			} else if result.Message != resp.Message {
+				resp.Message += "：" + result.Message
+			}
 		}
-		if checkErr == nil || isAlreadyCheckin(checkErr) {
+		if result.Status == "checked" || result.Status == "already" {
 			if remain, _, _, _, qerr := resourceSummary(client, realm, cred); qerr == nil {
 				resp.Remain = &remain
 				RecordManualLedger(authIDForFile(file, cred), file.AuthIndex, remain)
@@ -139,6 +151,21 @@ func (s *managementService) checkinHandler(body []byte) (pluginapi.ManagementRes
 		results = append(results, resp)
 	}
 	return jsonManagementResponse(http.StatusOK, map[string]any{"results": results})
+}
+
+func mapCheckinManagementStatus(status string) string {
+	switch status {
+	case "checked":
+		return "OK"
+	case "already":
+		return "ALREADY"
+	case "pending":
+		return "PENDING"
+	case "auth_invalid":
+		return "AUTH_INVALID"
+	default:
+		return "FAIL"
+	}
 }
 
 // streakHandler 处理 POST /workbuddy/streak（auth_index 为空 = 全部账号）。

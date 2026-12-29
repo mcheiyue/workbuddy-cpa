@@ -98,16 +98,60 @@ func TestFetchAndParse_AllUAFail(t *testing.T) {
 	}
 }
 
+func TestFetchAndRegister_AllUAFailReusesSnapshot(t *testing.T) {
+	var fail bool
+	doer := doerFunc(func(req *http.Request) (*http.Response, error) {
+		if fail {
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Body:       io.NopCloser(strings.NewReader("boom")),
+				Header:     make(http.Header), Request: req,
+			}, nil
+		}
+		return jsonResp(req, `{"code":0,"data":{"models":[{"id":"grok-4.7","name":"Grok 4.7"}]}}`), nil
+	})
+
+	reg := NewRegistry()
+	first, err := FetchAndRegister(context.Background(), doer, "global", "tok", "auth-snapshot", reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fail = true
+	second, err := FetchAndRegister(context.Background(), doer, "global", "tok", "auth-snapshot", reg)
+	if err != nil {
+		t.Fatalf("want previous snapshot after all fetches fail: %v", err)
+	}
+	if len(first) != 1 || len(second) != 1 || second[0].ID != first[0].ID || second[0].Name != first[0].Name {
+		t.Fatalf("snapshot=%v, want %v", second, first)
+	}
+	if got, err := reg.ResolveModel("auth-snapshot", second[0].ID); err != nil || got != "grok-4.7" {
+		t.Fatalf("fallback registry mapping=%q err=%v", got, err)
+	}
+}
+
+func TestFetchAndRegister_AllUAFailWithoutSnapshotReturnsError(t *testing.T) {
+	doer := doerFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusInternalServerError,
+			Body:       io.NopCloser(strings.NewReader("boom")),
+			Header:     make(http.Header), Request: req,
+		}, nil
+	})
+	if _, err := FetchAndRegister(context.Background(), doer, "global", "tok", "new-auth", NewRegistry()); err == nil {
+		t.Fatal("want error when every UA fetch fails without a snapshot")
+	}
+}
+
 func TestCatalogUserAgents_RealmAwarePlatform(t *testing.T) {
 	global := catalogUserAgentsFor("global")
 	cn := catalogUserAgentsFor("cn")
 	if len(global) != 2 || len(cn) != 2 {
 		t.Fatalf("global=%v cn=%v, want 2 each", global, cn)
 	}
-	if global[1] != "WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0" {
+	if global[1] != "WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0" {
 		t.Fatalf("global[1]=%q", global[1])
 	}
-	if cn[1] != "WorkBuddy/5.5.6 WorkBuddy/5.5.6 CLI/2.137.1" {
+	if cn[1] != "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0" {
 		t.Fatalf("cn[1]=%q", cn[1])
 	}
 }

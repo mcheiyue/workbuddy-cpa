@@ -142,8 +142,8 @@ type accountInfo struct {
 }
 
 // discoverAccounts 枚举全部 WorkBuddy 账号（CN+Global）。realm 任务分表由
-// buildWakes 的 scope 过滤决定，此处不再按 realm 排除（C1b：Global 需要
-// activity/keepalive/trial 调度；checkin/claim 由 scope 排除防风控，ref D4）。
+// buildWakes 的 scope 过滤决定，此处不再按 realm 排除（Global 需要
+// activity/checkin/keepalive/trial 调度；claim 仍由 scope 限制）。
 func (t *opsTicker) discoverAccounts() []accountInfo {
 	if t.listAccountsFn != nil {
 		return t.listAccountsFn()
@@ -229,6 +229,10 @@ func (t *opsTicker) runCheckin(acct accountInfo) {
 		}
 		t.finishTask("checkin", acct.authIndex, checkErr)
 	}()
+	if blocked, ok := checkinSecurityBlockFor(acct.authIndex); ok {
+		checkErr = fmt.Errorf("%s", blocked.Message)
+		return
+	}
 	hostFn := t.hostHTTPFn
 	if hostFn == nil {
 		hostFn = func(string) (*http.Client, error) { return newDirectControlClient() }
@@ -251,6 +255,9 @@ func (t *opsTicker) runCheckin(acct accountInfo) {
 		already = false
 		checkErr = fmt.Errorf("credential changed during check-in")
 		return
+	}
+	if isCheckinSecurityBlocked(checkErr) {
+		rememberCheckinSecurityBlockAt(acct.authIndex, checkinResultForError(checkErr), t.now())
 	}
 	if isSessionDead(checkErr) {
 		deadSessions.note(acct.authIndex) // 连续 3 次 12153 → 禁用（B1/挂起#4）

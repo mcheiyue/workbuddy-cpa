@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,7 +44,11 @@ func TestOpsTasksReadSavedCredentialsAfterRelogin(t *testing.T) {
 							t.Error("background request used the credential captured before relogin")
 						}
 						w.Header().Set("Content-Type", "application/json")
-						w.Write([]byte(`{"code":0,"data":{}}`))
+						if strings.Contains(r.URL.Path, "checkin-activity-status") {
+							w.Write([]byte(`{"code":0,"data":{"active":true,"today_checked_in":false}}`))
+						} else {
+							w.Write([]byte(`{"code":0,"data":{}}`))
+						}
 					}}}, nil
 				},
 				tickHook: func(_ string, err error) { outcome = err },

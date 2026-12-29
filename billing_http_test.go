@@ -71,6 +71,40 @@ func TestDoBillingJSON_UsesBillingDomainAndHeaders(t *testing.T) {
 	}
 }
 
+func TestDoBillingJSON_SelectsPathSpecificUserAgent(t *testing.T) {
+	const (
+		cnCheckinUA     = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.13.2 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+		globalCheckinUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.13.4 workbuddy-ai/5.13.4 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+	)
+	tests := []struct {
+		name  string
+		realm string
+		path  string
+		want  string
+	}{
+		{name: "cn daily checkin", realm: wbauth.RealmCN, path: "/v2/billing/meter/daily-checkin", want: cnCheckinUA},
+		{name: "cn activity status", realm: wbauth.RealmCN, path: "/billing/meter/checkin-activity-status", want: cnCheckinUA},
+		{name: "global daily checkin", realm: wbauth.RealmGlobal, path: "/billing/meter/daily-checkin", want: globalCheckinUA},
+		{name: "global activity status", realm: wbauth.RealmGlobal, path: "/v2/billing/meter/checkin-activity-status", want: globalCheckinUA},
+		{name: "ordinary billing", realm: wbauth.RealmCN, path: "/v2/billing/meter/get-user-resource", want: "axios/1.16.1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotUA string
+			client := &http.Client{Transport: &mockTransport{handler: func(w http.ResponseWriter, r *http.Request) {
+				gotUA = r.Header.Get("User-Agent")
+				_, _ = w.Write([]byte(`{"code":0,"msg":"","data":{}}`))
+			}}}
+			if _, err := doBillingJSON(client, tt.realm, wbauth.Credential{AccessToken: "tk"}, http.MethodPost, tt.path, nil); err != nil {
+				t.Fatal(err)
+			}
+			if gotUA != tt.want {
+				t.Fatalf("User-Agent=%q, want %q", gotUA, tt.want)
+			}
+		})
+	}
+}
+
 func TestDoBillingJSON_GlobalHostAndLanguage(t *testing.T) {
 	var gotReq *http.Request
 	mockHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -2,10 +2,14 @@ package wbexecutor
 
 import (
 	"bufio"
+	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
 )
+
+const streamInterruptedPayload = `{"error":{"message":"Upstream SSE stream failed: connection closed before completion","type":"upstream_error","code":"upstream_stream_interrupted"}}`
 
 // pumpStream 从上游 SSE 流逐帧读取，提取裸 JSON chunk，发给宿主。
 // RPC 出口按客户端协议决定是否补 data: 前缀。
@@ -15,13 +19,27 @@ import (
 // 其余场景按 index 聚合后完整放行；EOF 无 [DONE] 随既有错误关闭丢弃缓存。
 // 无 tool_calls 的常见流走 bytes.Contains 快路径，行为与旧版逐帧直通一致。
 func pumpStream(cfg Config, authID string, streamID string, r io.Reader, publicModel string, retryAfterHeader string) *ExecError {
-	return pumpStreamWithTools(cfg, authID, streamID, r, publicModel, retryAfterHeader, false)
+	return pumpStreamWithContext(context.Background(), cfg, authID, streamID, r, publicModel, retryAfterHeader, false)
 }
 
 func pumpStreamWithTools(cfg Config, authID string, streamID string, r io.Reader, publicModel string, retryAfterHeader string, toolsEnabled bool) *ExecError {
+	return pumpStreamWithContext(context.Background(), cfg, authID, streamID, r, publicModel, retryAfterHeader, toolsEnabled)
+}
+
+func pumpStreamWithContext(ctx context.Context, cfg Config, authID string, streamID string, r io.Reader, publicModel string, retryAfterHeader string, toolsEnabled bool) *ExecError {
 	br := bufio.NewReaderSize(r, 64*1024)
+	emitted := false
+	streamEmit := cfg.StreamEmit
+	cfg.StreamEmit = func(id string, payload []byte) error {
+		err := streamEmit(id, payload)
+		if err == nil {
+			emitted = true
+		}
+		return err
+	}
 	sawDone := false
 	sawData := false
+	sawErrorFrame := false
 	hold := &toolCallHold{}
 	var filter *dsmlResidualFilter
 	if toolsEnabled {
@@ -60,6 +78,10 @@ func pumpStreamWithTools(cfg Config, authID string, streamID string, r io.Reader
 				break
 			}
 			if ok {
+				var frame map[string]json.RawMessage
+				if json.Unmarshal([]byte(payload), &frame) == nil && frame["error"] != nil {
+					sawErrorFrame = true
+				}
 				if execErr := checkBusinessError([]byte(payload), retryAfterHeader); execErr != nil {
 					return execErr
 				}
@@ -86,18 +108,45 @@ func pumpStreamWithTools(cfg Config, authID string, streamID string, r io.Reader
 			if err == io.EOF {
 				break
 			}
-			return &ExecError{Kind: ErrTransport, Status: http.StatusBadGateway, Msg: "stream read error"}
+			if ctx.Err() != nil {
+				hold.reset()
+				return &ExecError{Kind: ErrClient, Status: 499, Msg: "request canceled"}
+			}
+			if emitted && !sawErrorFrame {
+				if frameErr := emitInterrupted(ctx, cfg, streamID); frameErr != nil {
+					return frameErr
+				}
+			}
+			return &ExecError{Kind: ErrStreamTruncated, Status: http.StatusBadGateway, Msg: "stream read error"}
 		}
 	}
 	// EOF 断流：缓存的 tool_calls（可能截断）不外发，随下方错误关闭一并作废。
 	hold.reset()
+	if ctx.Err() != nil {
+		return &ExecError{Kind: ErrClient, Status: 499, Msg: "request canceled"}
+	}
 	if !sawData && !sawDone {
 		return &ExecError{Kind: ErrServer, Status: http.StatusBadGateway, Msg: "upstream stream contained no valid data events"}
 	}
 	if !sawDone {
+		if emitted && !sawErrorFrame {
+			if frameErr := emitInterrupted(ctx, cfg, streamID); frameErr != nil {
+				return frameErr
+			}
+		}
 		return &ExecError{Kind: ErrStreamTruncated, Status: http.StatusBadGateway, Msg: "stream ended without terminal event"}
 	}
 	cfg.StreamClose(streamID, "")
+	return nil
+}
+
+func emitInterrupted(ctx context.Context, cfg Config, streamID string) *ExecError {
+	if err := cfg.StreamEmit(streamID, []byte(streamInterruptedPayload)); err != nil {
+		if ctx.Err() != nil {
+			return &ExecError{Kind: ErrClient, Status: 499, Msg: "request canceled"}
+		}
+		return &ExecError{Kind: ErrClient, Status: 0, Msg: "stream emit failed"}
+	}
 	return nil
 }
 

@@ -14,10 +14,10 @@ const v3ConfigPath = "/v3/config"
 
 // 目录拉取 UA 版本按 realm 保存在本包，避免 models→executor 反向依赖。
 const (
-	catalogClientVersionCN     = "5.5.6"
-	catalogCliVersionCN        = "2.137.1"
-	catalogClientVersionGlobal = "5.9.4"
-	catalogCliVersionGlobal    = "2.165.0"
+	catalogClientVersionCN     = "5.13.2"
+	catalogCliVersionCN        = "2.185.0"
+	catalogClientVersionGlobal = "5.13.4"
+	catalogCliVersionGlobal    = "2.185.0"
 	// catalogLegacyCliUA 是历史沿用的纯 CLI UA，保持逐字不变以维持既有目录内容与顺序。
 	catalogLegacyCliUA = "CLI/2.63.2 CodeBuddy/2.63.2"
 )
@@ -125,6 +125,9 @@ func FetchAndParse(ctx context.Context, doer Doer, realm, accessToken string) ([
 func FetchAndRegister(ctx context.Context, doer Doer, realm, accessToken, authID string, reg *Registry) ([]ModelInfo, error) {
 	models, err := FetchAndParse(ctx, doer, realm, accessToken)
 	if err != nil {
+		if snapshot, ok := reg.modelSnapshot(authID); ok {
+			return snapshot, nil
+		}
 		return nil, err
 	}
 	mapping, entries := FilterAndBuild(models)
@@ -138,7 +141,7 @@ func FetchAndRegister(ctx context.Context, doer Doer, realm, accessToken, authID
 			efforts[entry.ID] = levels
 		}
 	}
-	reg.StoreWithMeta(authID, mapping, efforts)
+	reg.StoreWithModels(authID, mapping, efforts, entries)
 	return entries, nil
 }
 

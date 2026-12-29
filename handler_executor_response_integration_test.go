@@ -179,8 +179,8 @@ func TestExecutorExecuteStreamRPCClosesIncompleteSSEOnce(t *testing.T) {
 	if got := streamOpenCount.Load(); got != 1 {
 		t.Fatalf("upstream stream opens=%d, want 1 after partial output failure", got)
 	}
-	if got := emittedChunkCount.Load(); got != 1 {
-		t.Fatalf("emitted chunks=%d, want 1 partial chunk", got)
+	if got := emittedChunkCount.Load(); got != 2 {
+		t.Fatalf("emitted chunks=%d, want 1 partial chunk plus 1 sanitized error frame", got)
 	}
 	if got := downstreamCloseCount.Load(); got != 1 {
 		t.Fatalf("downstream close calls=%d, want 1", got)
@@ -195,13 +195,13 @@ func TestExecutorExecuteStreamRPCClosesIncompleteSSEOnce(t *testing.T) {
 	if err := json.Unmarshal(downstreamClosePayload, &closeRequest); err != nil {
 		t.Fatal(err)
 	}
-	if closeRequest.Error != "upstream transport (http 502): stream read error" {
+	if closeRequest.Error != "upstream stream_truncated (http 502): stream read error" {
 		t.Fatalf("close error=%q, want structured stream failure", closeRequest.Error)
 	}
 	if closeRequest.ErrorDetail == nil {
 		t.Fatal("close error detail is missing")
 	}
-	if closeRequest.ErrorDetail.Code != "transport" {
+	if closeRequest.ErrorDetail.Code != "stream_truncated" {
 		t.Fatalf("close error code=%q, want transport", closeRequest.ErrorDetail.Code)
 	}
 	if closeRequest.ErrorDetail.Message != closeRequest.Error {

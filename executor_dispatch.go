@@ -179,6 +179,7 @@ var sharedDegradeGate = wbexecutor.NewDegradeGate()
 var (
 	sharedEgressGate         = wbexecutor.NewEgressGate()
 	sharedContentDegradeGate = wbexecutor.NewContentDegradeGate()
+	sharedAuth401Gate        = wbexecutor.NewAuth401Gate()
 )
 
 // buildExecutorConfig 构建 wbexecutor 的依赖注入。
@@ -191,6 +192,8 @@ func buildExecutorConfig(req rpcExecutorRequest) (wbexecutor.Config, error) {
 	}
 	return wbexecutor.Config{
 		Doer:           client.Transport.RoundTrip,
+		Refresh:        refreshExecutorCredential(req.HostCallbackID),
+		Auth401Gate:    sharedAuth401Gate,
 		StreamDoer:     makeHostStreamDoer(req.HostCallbackID),
 		Resolver:       defaultRegistry,
 		Efforts:        defaultRegistry.Efforts,
@@ -223,6 +226,8 @@ func buildExecuteRequest(req rpcExecutorRequest) (wbexecutor.ExecuteRequest, err
 		ChatBaseURL:    wbauth.RealmBase(realm),
 		Cred: wbexecutor.Credential{
 			AccessToken:  cred.AccessToken,
+			RefreshToken: cred.RefreshToken,
+			ExpiresAt:    cred.ExpiresAt,
 			UID:          cred.UID,
 			DeviceToken:  cred.DeviceToken,
 			EnterpriseID: cred.EnterpriseID,
@@ -230,6 +235,86 @@ func buildExecuteRequest(req rpcExecutorRequest) (wbexecutor.ExecuteRequest, err
 			Realm:        cred.Realm,
 		},
 	}, nil
+}
+
+func refreshExecutorCredential(callbackID string) func(context.Context, string, wbexecutor.Credential) (wbexecutor.Credential, error) {
+	return func(ctx context.Context, authID string, requested wbexecutor.Credential) (wbexecutor.Credential, error) {
+		refreshed, err := authRefreshMutex.Do(authID, func() (wbauth.RefreshResult, error) {
+			authFileWriteMu.Lock()
+			defer authFileWriteMu.Unlock()
+
+			raw, err := callHostJSON(pluginabi.MethodHostAuthList, nil)
+			if err != nil {
+				return wbauth.RefreshResult{}, fmt.Errorf("auth list unavailable")
+			}
+			var list struct {
+				Files []pluginapi.HostAuthFileEntry `json:"files"`
+			}
+			if err := json.Unmarshal(raw, &list); err != nil {
+				return wbauth.RefreshResult{}, fmt.Errorf("invalid auth list")
+			}
+			var account *pluginapi.HostAuthFileEntry
+			for i := range list.Files {
+				entry := &list.Files[i]
+				if entry.ID == authID && strings.EqualFold(entry.Provider, wbauth.Provider) && !entry.RuntimeOnly && strings.HasSuffix(strings.ToLower(entry.Name), ".json") {
+					account = entry
+					break
+				}
+			}
+			if account == nil || account.AuthIndex == "" {
+				return wbauth.RefreshResult{}, fmt.Errorf("physical workbuddy account unavailable")
+			}
+			ticker := &opsTicker{callHostFn: callHostJSON}
+			oldRaw, err := ticker.authPhysicalJSON(account.AuthIndex)
+			if err != nil {
+				return wbauth.RefreshResult{}, err
+			}
+			cred, err := wbauth.Parse(oldRaw)
+			if err != nil {
+				return wbauth.RefreshResult{}, err
+			}
+			if cred.AccessToken != requested.AccessToken {
+				return wbauth.RefreshResult{Credential: cred, NextRefreshAfter: cred.AuthData(account.Name).NextRefreshAfter}, nil
+			}
+			httpClient, err := newHostHTTPClient(callbackID)
+			if err != nil {
+				return wbauth.RefreshResult{}, err
+			}
+			realm := wbauth.ResolveRealm(cred.Realm, cred.Domain)
+			result, err := wbauth.Refresh(ctx, httpClient, wbauth.RealmBase(realm), wbauth.RealmOrigin(realm), cred)
+			if err != nil {
+				return wbauth.RefreshResult{}, err
+			}
+
+			for range 3 {
+				currentRaw, readErr := ticker.authPhysicalJSON(account.AuthIndex)
+				if readErr != nil {
+					return wbauth.RefreshResult{}, readErr
+				}
+				current, parseErr := wbauth.Parse(currentRaw)
+				if parseErr != nil || credentialDigest(current) != credentialDigest(cred) {
+					return wbauth.RefreshResult{}, fmt.Errorf("credential changed during refresh")
+				}
+				data := result.Credential.AuthData(account.Name)
+				payload, mergeErr := mergeForeignAuthMetadata(currentRaw, data.StorageJSON)
+				if mergeErr != nil {
+					return wbauth.RefreshResult{}, mergeErr
+				}
+				if _, saveErr := callHostJSON(pluginabi.MethodHostAuthSave, pluginapi.HostAuthSaveRequest{Name: account.Name, JSON: payload}); saveErr == nil {
+					return result, nil
+				} else if err = saveErr; err != nil {
+					continue
+				}
+			}
+			return wbauth.RefreshResult{}, err
+		})
+		if err != nil {
+			return wbexecutor.Credential{}, err
+		}
+		return wbexecutor.Credential{AccessToken: refreshed.Credential.AccessToken, RefreshToken: refreshed.Credential.RefreshToken,
+			ExpiresAt: refreshed.Credential.ExpiresAt, UID: refreshed.Credential.UID, DeviceToken: refreshed.Credential.DeviceToken,
+			EnterpriseID: refreshed.Credential.EnterpriseID, Domain: refreshed.Credential.Domain, Realm: refreshed.Credential.Realm}, nil
+	}
 }
 
 func hostStreamEmit(streamID string, payload []byte) error {

@@ -43,6 +43,10 @@ type Config struct {
 	Egress *EgressGate
 	// ContentDegrade 提示词层内容拦截降级门（B4）；nil=不启用。
 	ContentDegrade *ContentDegradeGate
+	// Refresh 在账号首次收到可确认的 HTTP 401 时刷新凭据；nil=不刷新。
+	Refresh func(context.Context, string, Credential) (Credential, error)
+	// Auth401Gate 二次 401 后的账号级当日抑制门；nil=不启用。
+	Auth401Gate *Auth401Gate
 	// OnUsage C4 消耗观测回调：上游 usage.credit 存在（含 0）且 tokens>0 时
 	// 触发一次；credit 缺失不触发（ref P0：缺失≠0）。nil=不记。
 	OnUsage func(authID, model string, credit float64, tokens int)
@@ -79,6 +83,8 @@ func (c Config) efforts(authID, publicModelID string) []string {
 // Credential 执行器需要的账号信息子集（从 wbauth.Credential 映射）。
 type Credential struct {
 	AccessToken  string
+	RefreshToken string
+	ExpiresAt    int64
 	UID          string
 	DeviceToken  string
 	EnterpriseID string

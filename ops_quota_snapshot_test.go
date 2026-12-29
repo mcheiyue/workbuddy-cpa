@@ -9,9 +9,8 @@ import (
 )
 
 // --- global 每日余额快照任务（2026-10-14） ---
-// 背景：CN 的余额快照挂在 checkin 成功路径（ops_scheduler.go runCheckin），
-// global 不跑 checkin（ref D4 防风控）→ global 的每日 +30 活跃奖在 ledger 零记录。
-// 本批给 global 补独立 quota 任务（hour 23）；CN 不排，避免一日双记。
+// 背景：CN 与 global 的余额快照都挂在 checkin 成功路径（ops_scheduler.go runCheckin）。
+// global 仍保留独立 quota 任务（hour 23），CN 不排，避免一日双记。
 
 // TestBuildWakes_GlobalIncludesQuotaSnapshot global 域含每日 quota 快照任务（hour 23）；
 // CN 不排（CN 快照仍走 checkin 路径）。

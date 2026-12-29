@@ -157,6 +157,121 @@ func TestCheckinHandlerSurfacesSafeFailureReason(t *testing.T) {
 	t.Logf("management checkin status=%d safe_reason_present=true credentials_absent=true", resp.StatusCode)
 }
 
+func TestCheckinHandlerPreservesOptionalCredit(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		checkin     string
+		wantStatus  string
+		wantMessage string
+		wantCredit  *int64
+		wantStreak  *int64
+		wantJSON    bool
+	}{
+		{name: "credit zero is real", checkin: `{"code":0,"msg":"ok","data":{"credit":0,"streak_days":1}}`, wantStatus: "OK", wantMessage: "签到成功", wantCredit: ptrInt64(0), wantStreak: ptrInt64(1), wantJSON: true},
+		{name: "missing credit is omitted", checkin: `{"code":0,"msg":"ok","data":{}}`, wantStatus: "OK", wantMessage: "签到成功", wantJSON: false},
+		{name: "already keeps activity result", checkin: `{"code":10001,"msg":"今天已签到，请明天再来"}`, wantStatus: "ALREADY", wantMessage: "今天已签到", wantCredit: ptrInt64(0), wantStreak: ptrInt64(0), wantJSON: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var violations []string
+			svc := &managementService{
+				hostCall: benefitHostCall(&violations, benefitTestFiles()[:1], map[string][]byte{"cn1": controlTestCredential()}),
+				newHTTPClient: func() (*http.Client, error) {
+					return &http.Client{Transport: &mockTransport{handler: func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Content-Type", "application/json")
+						if strings.Contains(r.URL.Path, "checkin-activity-status") {
+							if tc.wantStatus == "ALREADY" {
+								_, _ = w.Write([]byte(`{"code":0,"msg":"ok","data":{"active":true,"today_checked_in":true,"today_credit":0,"streak_days":0}}`))
+							} else {
+								_, _ = w.Write([]byte(`{"code":0,"msg":"ok","data":{"active":true,"today_checked_in":false}}`))
+							}
+							return
+						}
+						if strings.Contains(r.URL.Path, "daily-checkin") {
+							_, _ = w.Write([]byte(tc.checkin))
+							return
+						}
+						_, _ = w.Write([]byte(`{"code":0,"msg":"ok","data":{"Response":{"Data":{"Accounts":[]}}}}`))
+					}}}, nil
+				},
+			}
+			resp, err := svc.checkinHandler([]byte(`{"auth_index":"cn1"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body struct {
+				Results []struct {
+					Status     string `json:"status"`
+					Message    string `json:"message"`
+					Credit     *int64 `json:"credit"`
+					StreakDays *int64 `json:"streak_days"`
+				} `json:"results"`
+			}
+			if err := json.Unmarshal(resp.Body, &body); err != nil {
+				t.Fatal(err)
+			}
+			if len(body.Results) != 1 || body.Results[0].Status != tc.wantStatus || body.Results[0].Message != tc.wantMessage {
+				t.Fatalf("response=%s, want status=%q message=%q", resp.Body, tc.wantStatus, tc.wantMessage)
+			}
+			if (body.Results[0].Credit == nil) != (tc.wantCredit == nil) || (body.Results[0].StreakDays == nil) != (tc.wantStreak == nil) {
+				t.Fatalf("response=%s, want credit=%v streak=%v", resp.Body, tc.wantCredit, tc.wantStreak)
+			}
+			if tc.wantCredit != nil && *body.Results[0].Credit != *tc.wantCredit {
+				t.Fatalf("credit=%d, want %d", *body.Results[0].Credit, *tc.wantCredit)
+			}
+			if tc.wantStreak != nil && *body.Results[0].StreakDays != *tc.wantStreak {
+				t.Fatalf("streak_days=%d, want %d", *body.Results[0].StreakDays, *tc.wantStreak)
+			}
+			if strings.Contains(string(resp.Body), `"credit":`) != tc.wantJSON {
+				t.Fatalf("response=%s, want credit field=%v", resp.Body, tc.wantJSON)
+			}
+			if len(violations) != 0 {
+				t.Fatalf("used host bridge: %v", violations)
+			}
+		})
+	}
+}
+
+func ptrInt64(value int64) *int64 { return &value }
+
+func TestCheckinHandlerIncludesBusinessCodeWithoutToken(t *testing.T) {
+	var violations []string
+	const secret = "checkin-secret-token"
+	svc := &managementService{
+		hostCall: benefitHostCall(&violations, benefitTestFiles()[:1], map[string][]byte{"cn1": controlTestCredential()}),
+		newHTTPClient: func() (*http.Client, error) {
+			return billingErrorClient(http.StatusForbidden, `{"code":4003,"msg":"This check-in was blocked for security reasons. Bearer `+secret+`"}`), nil
+		},
+	}
+	previous := defaultManagementService
+	defaultManagementService = svc
+	t.Cleanup(func() { defaultManagementService = previous })
+	resetCheckinSecurityBlocks()
+	resp := decodeLikeHost(t, pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v0/management/workbuddy/checkin",
+		Body:   []byte(`{"auth_index":"cn1"}`),
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("management status=%d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	var body struct {
+		Results []struct {
+			Status  string `json:"status"`
+			Code    *int64 `json:"code"`
+			Message string `json:"message"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(resp.Body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Results) != 1 || body.Results[0].Status != "FAIL" || body.Results[0].Code == nil || *body.Results[0].Code != 4003 {
+		t.Fatalf("checkin result=%s, want FAIL code=4003", resp.Body)
+	}
+	if strings.Contains(string(resp.Body), secret) || !strings.Contains(body.Results[0].Message, "blocked for security") {
+		t.Fatalf("message was not safely preserved: %s", resp.Body)
+	}
+}
+
 func TestBenefitsHandlerSurfacesCheckinStatusError(t *testing.T) {
 	var violations []string
 	svc := &managementService{

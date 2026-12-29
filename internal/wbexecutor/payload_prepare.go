@@ -1,6 +1,14 @@
 package wbexecutor
 
-import "encoding/json"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+const clientCLIVersion = "2.185.0"
 
 // PreparePayload 对下游 chat completion JSON 做上游适配改写：
 //  1. 强制 stream:true（上游拒绝非流式）
@@ -11,6 +19,10 @@ import "encoding/json"
 //
 // ref: workbuddy2api/internal/upstream/payload.go
 func PreparePayload(src []byte) []byte {
+	return preparePayloadWithConversation(src, "")
+}
+
+func preparePayloadWithConversation(src []byte, conversationID string) []byte {
 	if len(src) == 0 {
 		return src
 	}
@@ -48,9 +60,94 @@ func PreparePayload(src []byte) []byte {
 	// 必须在 normalizeRoles（developer→system）与 A3a 重排之后跑：
 	// 上游 11128 实测拒首条非 system；把首个 system 挪到首位或注入缺省。
 	ensureLeadingSystem(obj)
+	injectClientExtras(obj, conversationID)
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return src
 	}
 	return out
+}
+
+func injectClientExtras(obj map[string]any, conversationID string) {
+	if _, has := obj["cache_retention"]; !has {
+		obj["cache_retention"] = "long"
+	}
+	if _, has := obj["reasoning_summary"]; !has && reasoningRequested(obj) {
+		obj["reasoning_summary"] = "auto"
+	}
+	if _, has := obj["extra_vars"]; !has {
+		obj["extra_vars"] = buildClientExtraVars(obj, conversationID)
+	}
+}
+
+func reasoningRequested(obj map[string]any) bool {
+	for _, key := range []string{"reasoning_effort", "reasoningEffort"} {
+		if _, ok := obj[key].(string); ok {
+			return true
+		}
+	}
+	if reasoning, ok := obj["reasoning"].(map[string]any); ok {
+		if _, ok := reasoning["effort"].(string); ok {
+			return true
+		}
+	}
+	if thinking, ok := obj["thinking"].(map[string]any); ok {
+		if typ, _ := thinking["type"].(string); strings.EqualFold(strings.TrimSpace(typ), "enabled") {
+			return true
+		}
+	}
+	return false
+}
+
+func buildClientExtraVars(obj map[string]any, conversationID string) map[string]any {
+	raw, err := json.Marshal(map[string]any{
+		"schemaVersion":   1,
+		"harnessVersion":  clientCLIVersion,
+		"stepIndex":       0,
+		"contextWindowId": contextWindowID(obj, conversationID),
+		"agent":           map[string]any{"depth": 0},
+	})
+	if err != nil {
+		return nil
+	}
+	return map[string]any{
+		"harnessMetadata": string(raw),
+		"initiator":       trailingInitiator(obj),
+		"interactionType": "prompt",
+	}
+}
+
+func trailingInitiator(obj map[string]any) string {
+	msgs, ok := obj["messages"].([]any)
+	if !ok || len(msgs) == 0 {
+		return "user"
+	}
+	last, ok := msgs[len(msgs)-1].(map[string]any)
+	if !ok {
+		return "user"
+	}
+	if role, _ := last["role"].(string); strings.EqualFold(strings.TrimSpace(role), "user") {
+		return "user"
+	}
+	return "agent"
+}
+
+func contextWindowID(obj map[string]any, conversationID string) string {
+	seed := conversationID
+	if seed == "" {
+		for _, key := range []string{"conversation_id", "conversationId", "session_id", "sessionId"} {
+			if value, ok := obj[key].(string); ok && value != "" {
+				seed = value
+				break
+			}
+		}
+	}
+	if seed == "" {
+		seed = "no-conversation"
+	}
+	sum := sha256.Sum256([]byte("wb2a:ctxwin:" + seed))
+	b := sum[:16]
+	return fmt.Sprintf("%s-%s-%s-%s-%s", hex.EncodeToString(b[0:4]), hex.EncodeToString(b[4:6]),
+		hex.EncodeToString([]byte{(b[6] & 0x0f) | 0x70, b[7]}),
+		hex.EncodeToString([]byte{(b[8] & 0x3f) | 0x80, b[9]}), hex.EncodeToString(b[10:16]))
 }

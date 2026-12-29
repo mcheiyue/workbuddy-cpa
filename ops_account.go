@@ -29,8 +29,8 @@ type opsDailyTask struct {
 }
 
 var opsDailyTasks = []opsDailyTask{
-	{name: "checkin", hour: 9, scope: wbauth.RealmCN, run: (*opsTicker).runCheckin},          // ref D4：global 无签到体系，自动跳过防风控
-	{name: "checkin", hour: 21, scope: wbauth.RealmCN, run: (*opsTicker).runCheckin},         // ref CheckinHours=[9,21] 两时点无条件都发，21 点是 9 点失败的第二次机会
+	{name: "checkin", hour: 9, run: (*opsTicker).runCheckin},                                 // CN/global 两时点签到
+	{name: "checkin", hour: 21, run: (*opsTicker).runCheckin},                                // 21 点是 9 点失败的第二次机会
 	{name: "activity", hour: 10, run: (*opsTicker).runActivity},                              // ref PR #45：CN 与 global 都上报
 	{name: "claim", hour: 11, scope: wbauth.RealmCN, run: (*opsTicker).runClaimCredits},      // ref：global growth 500，CN-only
 	{name: "benefits", hour: 11, run: (*opsTicker).runClaimBenefits},                         // 权益（gift/补偿）有硬到期，见 ops_benefits.go；不可领时零写请求
@@ -86,8 +86,8 @@ func (t *opsTicker) accountLoop(acct accountInfo) {
 		return
 	case <-timer.C:
 	}
-	// 首轮立即签到仅对 checkin 任务适用的 realm（global 跳过防风控，ref D4；
-	// 按名查表而非硬编码下标，任务顺序变更不破坏门控）。
+	// 首轮立即签到对每个适用 realm 的 checkin 任务执行；按名查表而非硬编码下标，
+	// 任务顺序变更不破坏门控。
 	for _, task := range opsDailyTasks {
 		if task.name == "checkin" && task.appliesTo(acct.realm) {
 			t.runCheckin(acct) // 立即首轮（10001 幂等兜底）

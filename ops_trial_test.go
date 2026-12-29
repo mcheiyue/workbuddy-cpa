@@ -32,20 +32,18 @@ func TestBuildWakes_CNScopeExcludesTrialAndGlobalOnly(t *testing.T) {
 	}
 }
 
-func TestBuildWakes_GlobalScopeExcludesCheckinAndClaim(t *testing.T) {
+func TestBuildWakes_GlobalScopeExcludesClaim(t *testing.T) {
 	now := time.Date(2026, 9, 27, 8, 0, 0, 0, time.Local)
 	wakes := buildWakes(now, wbauth.RealmGlobal)
 	names := make(map[string]bool, len(wakes))
 	for _, w := range wakes {
 		names[w.task.name] = true
 	}
-	if len(wakes) != 5 {
-		// 预期行为变更（2026-10-14 global 每日 quota 快照任务落地 → 3→4；
-		// 2026-10-17 权益自动领取槽 benefits 落地 → 4→5）
-		t.Fatalf("global wakes=%d, want 5 (activity/benefits/trial/quota/keepalive)", len(wakes))
+	if len(wakes) != 7 {
+		t.Fatalf("global wakes=%d, want 7 (checkin×2/activity/benefits/trial/quota/keepalive)", len(wakes))
 	}
-	if names["checkin"] {
-		t.Fatal("global scope must not schedule checkin (ref D4 防风控)")
+	if !names["checkin"] {
+		t.Fatal("global scope must schedule checkin")
 	}
 	if names["claim"] {
 		t.Fatal("global scope must not schedule claim (ref global growth 500)")

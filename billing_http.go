@@ -6,13 +6,30 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/mcheiyue/workbuddy-cpa/internal/wbauth"
 	"github.com/mcheiyue/workbuddy-cpa/internal/wbexecutor"
 )
 
-// billingUA 逐字对照 reference headers.go（client_name != SaaS 的默认 billing UA）。
-const billingUA = "WorkBuddy/5.5.6"
+// billingUA 逐字对照 reference headers.go 的普通 billing UA。
+const billingUA = "axios/1.16.1"
+
+const (
+	checkinUACN     = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.13.2 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+	checkinUAGlobal = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.13.4 workbuddy-ai/5.13.4 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+)
+
+func billingUserAgent(realm, path string) string {
+	if strings.HasSuffix(path, "/billing/meter/daily-checkin") ||
+		strings.HasSuffix(path, "/billing/meter/checkin-activity-status") {
+		if realm == wbauth.RealmGlobal {
+			return checkinUAGlobal
+		}
+		return checkinUACN
+	}
+	return billingUA
+}
 
 // doBillingJSON 发 billing 域请求并解信封。
 // base 与请求头对照 reference client.go.New/BillingHeaders：
@@ -39,7 +56,7 @@ func doBillingJSON(client *http.Client, realm string, cred wbauth.Credential, me
 	} else {
 		req.Header.Set("Accept-Language", "zh-CN")
 	}
-	req.Header.Set("User-Agent", billingUA)
+	req.Header.Set("User-Agent", billingUserAgent(realm, path))
 	if cred.UID != "" {
 		req.Header.Set("X-User-Id", cred.UID)
 		req.Header.Set("X-Machine-ID", wbexecutor.AccountStableID(cred.UID, "machine"))

@@ -20,13 +20,17 @@ type modelRecord struct {
 // Registry per-AuthID 的模型反向映射注册表，RWMutex 并发安全。
 // 快照语义：每次 ForAuth 调用替换整个 authID 桶（原子写入），读侧无锁快照。
 type Registry struct {
-	mu     sync.RWMutex
-	byAuth map[string]map[string]modelRecord
+	mu           sync.RWMutex
+	byAuth       map[string]map[string]modelRecord
+	modelsByAuth map[string][]ModelInfo
 }
 
 // NewRegistry 创建空注册表。
 func NewRegistry() *Registry {
-	return &Registry{byAuth: make(map[string]map[string]modelRecord)}
+	return &Registry{
+		byAuth:       make(map[string]map[string]modelRecord),
+		modelsByAuth: make(map[string][]ModelInfo),
+	}
 }
 
 // Store 存储一个 authID 的完整映射快照（原子替换）。
@@ -36,6 +40,15 @@ func (r *Registry) Store(authID string, mapping map[string]string) {
 
 // StoreWithMeta 存储映射快照（本阶段 meta 固定为 nil，预留扩展点）。
 func (r *Registry) StoreWithMeta(authID string, mapping map[string]string, efforts map[string][]string) {
+	r.store(authID, mapping, efforts, nil, false)
+}
+
+// StoreWithModels 存储映射及其完整模型条目快照，供目录拉取失败时回退。
+func (r *Registry) StoreWithModels(authID string, mapping map[string]string, efforts map[string][]string, models []ModelInfo) {
+	r.store(authID, mapping, efforts, models, true)
+}
+
+func (r *Registry) store(authID string, mapping map[string]string, efforts map[string][]string, models []ModelInfo, keepModels bool) {
 	if r == nil {
 		return
 	}
@@ -56,8 +69,49 @@ func (r *Registry) StoreWithMeta(authID string, mapping map[string]string, effor
 		}
 	}
 	r.mu.Lock()
+	if r.byAuth == nil {
+		r.byAuth = make(map[string]map[string]modelRecord)
+	}
+	if r.modelsByAuth == nil {
+		r.modelsByAuth = make(map[string][]ModelInfo)
+	}
 	r.byAuth[authID] = snapshot
+	if keepModels {
+		r.modelsByAuth[authID] = cloneModelInfos(models)
+	} else {
+		delete(r.modelsByAuth, authID)
+	}
 	r.mu.Unlock()
+}
+
+func (r *Registry) modelSnapshot(authID string) ([]ModelInfo, bool) {
+	if r == nil {
+		return nil, false
+	}
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return nil, false
+	}
+	r.mu.RLock()
+	models, ok := r.modelsByAuth[authID]
+	if ok {
+		models = cloneModelInfos(models)
+	}
+	r.mu.RUnlock()
+	return models, ok
+}
+
+func cloneModelInfos(models []ModelInfo) []ModelInfo {
+	if models == nil {
+		return nil
+	}
+	out := make([]ModelInfo, len(models))
+	for i, model := range models {
+		model.Tags = append([]string(nil), model.Tags...)
+		model.Reasoning.SupportedEfforts = append([]string(nil), model.Reasoning.SupportedEfforts...)
+		out[i] = model
+	}
+	return out
 }
 
 // Efforts returns the reasoning levels registered for a public model ID.

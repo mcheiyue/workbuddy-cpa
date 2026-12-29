@@ -3,10 +3,17 @@ package wbauth
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -67,11 +74,12 @@ type StartResult struct {
 	AuthURL string
 }
 
-// Start 发起 Device OAuth：POST /v2/plugin/auth/state?platform=CLI。
+// Start 发起 Device OAuth。Start 的公共签名没有 realm 参数，因此按 origin 选择站点；
+// 空值或未知 origin 保持 CN 默认行为。
 func Start(ctx context.Context, client *http.Client, baseURL, origin string) (StartResult, error) {
-	h := commonHeaders(origin)
+	platform, _, version := loginSiteForOrigin(origin)
 	data, err := doJSON(ctx, client, http.MethodPost,
-		baseURL+"/v2/plugin/auth/state?platform=CLI", h, []byte("{}"))
+		baseURL+"/v2/plugin/auth/state?platform="+platform, stateHeaders(origin), []byte("{}"))
 	if err != nil {
 		return StartResult{}, fmt.Errorf("auth state: %w", err)
 	}
@@ -82,7 +90,7 @@ func Start(ctx context.Context, client *http.Client, baseURL, origin string) (St
 	if err := json.Unmarshal(data, &st); err != nil || st.State == "" || st.AuthURL == "" {
 		return StartResult{}, fmt.Errorf("auth state: missing state or authUrl")
 	}
-	return StartResult{State: st.State, AuthURL: st.AuthURL}, nil
+	return StartResult{State: st.State, AuthURL: decorateLoginURL(st.AuthURL, version)}, nil
 }
 
 // PollResult 是 Device OAuth poll 的返回值。
@@ -91,32 +99,148 @@ type PollResult struct {
 	Pending    bool
 }
 
+const (
+	loginDeviceTokenMaxLen  = 65536
+	loginDeviceTokenFileTTL = 5 * time.Second
+)
+
+type loginDeviceTokenFileEntry struct {
+	token string
+	at    time.Time
+}
+
+var loginDeviceTokenFiles = struct {
+	sync.Mutex
+	entries map[string]loginDeviceTokenFileEntry
+}{entries: make(map[string]loginDeviceTokenFileEntry)}
+
+// cleanLoginDeviceToken validates a supplied token without exposing it in errors or logs.
+func cleanLoginDeviceToken(raw string) string {
+	token := strings.TrimSpace(raw)
+	if token == "" || len(token) > loginDeviceTokenMaxLen {
+		return ""
+	}
+	for i := 0; i < len(token); i++ {
+		if token[i] < 0x21 || token[i] > 0x7e {
+			return ""
+		}
+	}
+	return token
+}
+
+func loginDeviceTokenFile(path string) string {
+	if path == "" {
+		return ""
+	}
+	now := time.Now()
+	loginDeviceTokenFiles.Lock()
+	defer loginDeviceTokenFiles.Unlock()
+	if cached, ok := loginDeviceTokenFiles.entries[path]; ok && now.Sub(cached.at) < loginDeviceTokenFileTTL {
+		return cached.token
+	}
+	var token string
+	if info, err := os.Stat(path); err == nil && !info.IsDir() && info.Size() <= loginDeviceTokenMaxLen+64 {
+		if raw, err := os.ReadFile(path); err == nil {
+			token = cleanLoginDeviceToken(string(raw))
+		}
+	}
+	loginDeviceTokenFiles.entries[path] = loginDeviceTokenFileEntry{token: token, at: now}
+	return token
+}
+
+func configuredLoginDeviceToken(uid string) string {
+	if token := cleanLoginDeviceToken(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN")); token != "" {
+		return token
+	}
+	path := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE"))
+	if path == "" {
+		return ""
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.IsDir() {
+		return loginDeviceTokenFile(path)
+	}
+	if uid != "" && safeLoginDeviceTokenUID(uid) {
+		if token := loginDeviceTokenFile(filepath.Join(path, uid+".txt")); token != "" {
+			return token
+		}
+		if token := loginDeviceTokenFile(filepath.Join(path, uid)); token != "" {
+			return token
+		}
+	}
+	return loginDeviceTokenFile(filepath.Join(path, "default.txt"))
+}
+
+func safeLoginDeviceTokenUID(uid string) bool {
+	if uid == "" || len(uid) > 128 {
+		return false
+	}
+	for i := 0; i < len(uid); i++ {
+		c := uid[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func resolveLoginDeviceToken(upstreamToken, uid string) string {
+	if token := cleanLoginDeviceToken(upstreamToken); token != "" {
+		return token
+	}
+	return configuredLoginDeviceToken(uid)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
 // Poll 轮询登录状态：GET /v2/plugin/auth/token + /v2/plugin/login/account。
 func Poll(ctx context.Context, client *http.Client, baseURL, origin, realm, state string) (PollResult, error) {
-	h := commonHeaders(origin)
+	pollOrigin := RealmOrigin(ResolveRealm(realm, ""))
 
-	// token 端点：code!=0 表示 pending（登录未完成），code=0 表示成功。
+	// token 端点只把官方 RetryFetchToken 视为 pending；未知业务码保留旧的
+	// pending 兼容行为，已知终态码必须返回错误，避免永久轮询。
+	deviceToken := configuredLoginDeviceToken("")
+	tokHeaders := tokenHeaders(pollOrigin)
+	if deviceToken != "" {
+		tokHeaders.Set("X-Device-Token", deviceToken)
+	}
 	env, err := doJSONRaw(ctx, client, http.MethodGet,
-		baseURL+"/v2/plugin/auth/token?state="+state, h, nil)
+		baseURL+"/v2/plugin/auth/token?state="+state, tokHeaders, nil)
 	if err != nil {
 		return PollResult{}, fmt.Errorf("token endpoint: %w", err)
 	}
 	if env.Code != 0 {
+		if loginCodeDisposition("token", env.Code) == loginCodeFatal {
+			return PollResult{}, fmt.Errorf("token endpoint: code=%d msg=%s", env.Code, env.Msg)
+		}
 		return PollResult{Pending: true}, nil
 	}
 	var tok struct {
-		AccessToken  string `json:"accessToken"`
-		RefreshToken string `json:"refreshToken"`
-		ExpiresIn    int64  `json:"expiresIn"`
-		Domain       string `json:"domain"`
+		AccessToken      string `json:"accessToken"`
+		RefreshToken     string `json:"refreshToken"`
+		ExpiresIn        int64  `json:"expiresIn"`
+		Domain           string `json:"domain"`
+		DeviceToken      string `json:"deviceToken"`
+		DeviceTokenSnake string `json:"device_token"`
 	}
 	if err := json.Unmarshal(env.Data, &tok); err != nil || tok.AccessToken == "" {
 		return PollResult{Pending: true}, nil
 	}
 
-	// account 端点拿 uid/nickname（带 Bearer）
-	acctH := h.Clone()
-	acctH.Set("Authorization", "Bearer "+tok.AccessToken)
+	// account 端点拿 uid/nickname（带 Bearer；与 token 端点使用不同头集）。
+	deviceToken = resolveLoginDeviceToken(firstNonEmpty(tok.DeviceToken, tok.DeviceTokenSnake), "")
+	acctH := accountHeaders(pollOrigin, tok.AccessToken)
+	if deviceToken != "" {
+		acctH.Set("X-Device-Token", deviceToken)
+	}
 	var acct struct {
 		UID          string `json:"uid"`
 		EnterpriseID string `json:"enterpriseId"`
@@ -127,6 +251,7 @@ func Poll(ctx context.Context, client *http.Client, baseURL, origin, realm, stat
 		_ = json.Unmarshal(acctRaw, &acct)
 	}
 
+	deviceToken = resolveLoginDeviceToken(firstNonEmpty(tok.DeviceToken, tok.DeviceTokenSnake), acct.UID)
 	cred := Credential{
 		AccessToken:  tok.AccessToken,
 		RefreshToken: tok.RefreshToken,
@@ -135,6 +260,7 @@ func Poll(ctx context.Context, client *http.Client, baseURL, origin, realm, stat
 		UID:          acct.UID,
 		EnterpriseID: acct.EnterpriseID,
 		Nickname:     acct.Nickname,
+		DeviceToken:  deviceToken,
 	}
 	if tok.ExpiresIn > 0 {
 		cred.ExpiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
@@ -142,14 +268,113 @@ func Poll(ctx context.Context, client *http.Client, baseURL, origin, realm, stat
 	return PollResult{Credential: cred}, nil
 }
 
-// commonHeaders 构造通用请求头。
+const (
+	loginVersionCN     = "5.13.2"
+	loginVersionGlobal = "5.13.4"
+	loginBuiltinCLI    = "2.185.0"
+)
+
+type loginCodeState uint8
+
+const (
+	loginCodeUnknown loginCodeState = iota
+	loginCodePending
+	loginCodeFatal
+)
+
+// loginCodeDisposition 保留官方 pending/fatal 码的内部判定；未知码由 Poll
+// 继续沿用旧 pending 行为，避免改变现有调用方的轮询协议。
+func loginCodeDisposition(endpoint string, code int) loginCodeState {
+	switch {
+	case endpoint == "token" && code == 11217, endpoint == "account" && code == 12151:
+		return loginCodePending
+	case code == 12005, code == 11212, code == 11216:
+		return loginCodeFatal
+	default:
+		return loginCodeUnknown
+	}
+}
+
+// loginSiteForOrigin 从现有 Start 的 origin 参数推导站点；Start 没有 realm 参数，
+// 未知或空 origin 必须回落 CN。
+func loginSiteForOrigin(origin string) (platform, userAgent, version string) {
+	if strings.Contains(strings.ToLower(origin), "workbuddy.ai") {
+		return "workbuddy-ai", "workbuddy-ai/" + loginVersionGlobal + " workbuddy-ai/" + loginVersionGlobal + " CLI/" + loginBuiltinCLI, loginVersionGlobal
+	}
+	return "workbuddy", "WorkBuddy/" + loginVersionCN + " WorkBuddy/" + loginVersionCN + " CLI/" + loginBuiltinCLI, loginVersionCN
+}
+
+// commonHeaders 构造设备码 RPC 的公共请求头。RPC 端点不使用浏览器 Origin、
+// Referer 或 X-Requested-With；保留 Content-Type 供现有 refresh POST 兼容复用。
 func commonHeaders(origin string) http.Header {
+	_, userAgent, _ := loginSiteForOrigin(origin)
 	h := http.Header{}
 	h.Set("Content-Type", "application/json")
 	h.Set("Accept", "application/json, text/plain, */*")
-	h.Set("X-Requested-With", "XMLHttpRequest")
-	h.Set("Origin", origin)
-	h.Set("Referer", origin+"/")
-	h.Set("User-Agent", "CLI/2.63.2 CodeBuddy/2.63.2")
+	h.Set("User-Agent", userAgent)
+	h.Set("X-Product", "SaaS")
+	h.Set("X-Request-ID", newRequestID())
 	return h
+}
+
+func stateHeaders(origin string) http.Header {
+	h := commonHeaders(origin)
+	h.Set("Content-Type", "application/json")
+	h.Set("X-Domain", rpcDomain(origin))
+	h.Set("X-Custom-Channel-Id", "unknown")
+	h.Set("X-No-User-Id", "true")
+	h.Set("X-No-Enterprise-Id", "true")
+	h.Set("X-No-Department-Info", "true")
+	h.Set("X-No-Authorization", "true")
+	return h
+}
+
+func tokenHeaders(origin string) http.Header {
+	h := commonHeaders(origin)
+	h.Del("Content-Type")
+	h.Set("X-No-User-Id", "true")
+	h.Set("X-No-Enterprise-Id", "true")
+	h.Set("X-No-Department-Info", "true")
+	h.Set("X-No-Authorization", "true")
+	return h
+}
+
+func accountHeaders(origin, accessToken string) http.Header {
+	h := commonHeaders(origin)
+	h.Del("Content-Type")
+	h.Set("X-Domain", rpcDomain(origin))
+	h.Set("X-No-User-Id", "true")
+	h.Set("X-No-Enterprise-Id", "true")
+	h.Set("X-No-Department-Info", "true")
+	h.Set("Authorization", "Bearer "+accessToken)
+	return h
+}
+
+func rpcDomain(origin string) string {
+	u, err := url.Parse(origin)
+	if err == nil && u.Hostname() != "" {
+		return u.Hostname()
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(origin, "https://"), "http://"), "/")
+}
+
+func newRequestID() string {
+	var b [16]byte
+	if _, err := cryptorand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%032x", time.Now().UnixNano())
+}
+
+func decorateLoginURL(raw, version string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	q := u.Query()
+	if q.Get("version") == "" {
+		q.Set("version", version)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
 }

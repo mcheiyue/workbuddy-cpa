@@ -118,7 +118,9 @@ func TestBuildChatHeaders_CN(t *testing.T) {
 		AccessToken: "tok123", UID: "u1", DeviceToken: "d1",
 		EnterpriseID: "e1", Domain: "corp.com", Realm: "cn",
 	}
-	wbexecutor.BuildChatHeaders(req, cred, "conv1", "", "")
+	messageID := "0123456789abcdef0123456789abcdef"
+	traceID := "fedcba98765432100123456789abcdef"
+	wbexecutor.BuildChatHeaders(req, cred, "conv1", messageID, traceID)
 	h := req.Header
 	assert := func(k, v string) {
 		t.Helper()
@@ -133,14 +135,35 @@ func TestBuildChatHeaders_CN(t *testing.T) {
 	assert("X-Agent-Purpose", "conversation")
 	assert("X-Product", "WorkBuddy")
 	assert("X-IDE-Type", "WorkBuddy")
+	assert("X-Client-Version", "5.13.2")
+	assert("X-Client-Platform", "windows")
+	assert("X-Client-Product", "WorkBuddy")
+	assert("X-Agent-Core", "agent-cli")
+	assert("X-Feature-Module", "local-task")
 	assert("X-Conversation-ID", "conv1")
+	assert("X-Conversation-Request-ID", messageID)
+	assert("X-Conversation-Message-ID", messageID)
+	assert("X-Trace-ID", traceID)
 	assert("X-B3-Sampled", "1")
 	assert("X-Device-Token", "d1")
+	baggage := h.Get("baggage")
+	if got := len(strings.Split(baggage, ",")); got != 8 {
+		t.Errorf("baggage members=%d, want 8: %q", got, baggage)
+	}
+	for _, want := range []string{
+		"workbuddy.prompt_request_id=" + traceID,
+		"codebuddy.session_id=conv1",
+		"codebuddy.conversation_request_id=" + messageID,
+	} {
+		if !strings.Contains(baggage, want) {
+			t.Errorf("baggage=%q, missing %q", baggage, want)
+		}
+	}
 	assert("Origin", "https://www.workbuddy.cn")
-	if got := h.Get("User-Agent"); got != "WorkBuddy/5.5.6 WorkBuddy/5.5.6 CLI/2.137.1" {
+	if got := h.Get("User-Agent"); got != "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0" {
 		t.Errorf("cn user-agent=%q", got)
 	}
-	if got := h.Get("X-IDE-Version"); got != "5.5.6" {
+	if got := h.Get("X-IDE-Version"); got != "5.13.2" {
 		t.Errorf("cn X-IDE-Version=%q", got)
 	}
 }
@@ -159,10 +182,25 @@ func TestBuildChatHeaders_Global(t *testing.T) {
 	if h.Get("Accept-Language") != "en-US" {
 		t.Error("global Accept-Language wrong")
 	}
-	if got := h.Get("User-Agent"); got != "WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0" {
+	if got := h.Get("User-Agent"); got != "WorkBuddy/5.13.4 WorkBuddy/5.13.4 CLI/2.185.0" {
 		t.Errorf("global user-agent=%q", got)
 	}
-	if got := h.Get("X-IDE-Version"); got != "5.9.4" {
+	if got := h.Get("X-Client-Version"); got != "5.13.4" {
+		t.Errorf("global X-Client-Version=%q", got)
+	}
+	if got := h.Get("X-Client-Platform"); got != "windows" {
+		t.Errorf("global X-Client-Platform=%q", got)
+	}
+	if got := h.Get("X-Client-Product"); got != "workbuddy-ai" {
+		t.Errorf("global X-Client-Product=%q", got)
+	}
+	if got := h.Get("X-Agent-Core"); got != "agent-cli" {
+		t.Errorf("global X-Agent-Core=%q", got)
+	}
+	if got := h.Get("X-Feature-Module"); got != "local-task" {
+		t.Errorf("global X-Feature-Module=%q", got)
+	}
+	if got := h.Get("X-IDE-Version"); got != "5.13.4" {
 		t.Errorf("global X-IDE-Version=%q", got)
 	}
 }

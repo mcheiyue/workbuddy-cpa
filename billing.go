@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -11,10 +12,12 @@ import (
 
 // billing 路径常量（逐字对照 reference upstream/client.go）。
 const (
-	billingMeterPath   = "/billing/meter/get-user-resource"
-	dailyCheckinPath   = "/billing/meter/daily-checkin"
-	billingMeterPathV2 = "/v2/billing/meter/get-user-resource"
-	dailyCheckinPathV2 = "/v2/billing/meter/daily-checkin"
+	billingMeterPath      = "/billing/meter/get-user-resource"
+	dailyCheckinPath      = "/billing/meter/daily-checkin"
+	billingMeterPathV2    = "/v2/billing/meter/get-user-resource"
+	dailyCheckinPathV2    = "/v2/billing/meter/daily-checkin"
+	checkinActivityPath   = "/billing/meter/checkin-activity-status"
+	checkinActivityPathV2 = "/v2/billing/meter/checkin-activity-status"
 )
 
 // billingMeterPaths 按 realm 返回候选路径序列：
@@ -33,6 +36,14 @@ func checkinMeterPaths(realm string) []string {
 		return []string{dailyCheckinPath, dailyCheckinPathV2}
 	}
 	return []string{dailyCheckinPathV2}
+}
+
+// checkinActivityMeterPaths 与 daily-checkin 同口径：CN 只走 /v2，global 保留 404 回落。
+func checkinActivityMeterPaths(realm string) []string {
+	if realm == wbauth.RealmGlobal {
+		return []string{checkinActivityPath, checkinActivityPathV2}
+	}
+	return []string{checkinActivityPathV2}
 }
 
 // apiEnvelope 上游统一信封。
@@ -104,10 +115,81 @@ func getUserResourceBody(client *http.Client, realm string, cred wbauth.Credenti
 	return &resp, nil
 }
 
-// dailyCheckin 执行每日签到。
+// checkinActivityReply 是签到活动状态响应；指针用于区分字段缺失与 false/0。
+type checkinActivityReply struct {
+	Active         *bool  `json:"active"`
+	TodayCheckedIn *bool  `json:"today_checked_in"`
+	StreakDays     *int64 `json:"streak_days"`
+	TodayCredit    *int64 `json:"today_credit"`
+}
+
+// dailyCheckinReply 是 daily-checkin 成功响应中的可选字段。
+// 指针用于区分真实的 credit=0 与上游没有返回字段。
+type dailyCheckinReply struct {
+	Credit     *int64 `json:"credit"`
+	StreakDays *int64 `json:"streak_days"`
+}
+
+func queryCheckinActivityForCheckin(client *http.Client, realm string, cred wbauth.Credential) (*checkinActivityReply, error) {
+	data, err := billingMeterJSON(client, realm, cred, http.MethodPost, checkinActivityMeterPaths(realm), map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	var activity checkinActivityReply
+	if len(data) > 0 && string(data) != "null" {
+		if err := json.Unmarshal(data, &activity); err != nil {
+			return nil, fmt.Errorf("checkin activity parse: %w", err)
+		}
+	}
+	if activity.Active == nil {
+		return nil, errors.New("checkin activity missing active")
+	}
+	return &activity, nil
+}
+
+// dailyCheckinWithResult 先读取活动状态，只有 active 且今天未签到才发 claim。
+func dailyCheckinWithResult(client *http.Client, realm string, cred wbauth.Credential) (checkinResult, error) {
+	activity, err := queryCheckinActivityForCheckin(client, realm, cred)
+	if err != nil {
+		return checkinResult{}, err
+	}
+	if !*activity.Active {
+		return checkinResult{Status: "pending", Message: "签到活动尚未开启或已结束", StreakDays: activity.StreakDays}, nil
+	}
+	if activity.TodayCheckedIn == nil {
+		return checkinResult{}, errors.New("checkin activity missing today_checked_in")
+	}
+	if *activity.TodayCheckedIn {
+		return checkinResult{
+			Status:     "already",
+			Message:    "今天已签到",
+			Credit:     activity.TodayCredit,
+			StreakDays: activity.StreakDays,
+		}, nil
+	}
+	data, err := billingMeterJSON(client, realm, cred, http.MethodPost, checkinMeterPaths(realm), map[string]any{})
+	if err != nil {
+		return checkinResult{}, err
+	}
+	var reply dailyCheckinReply
+	if len(data) > 0 && string(data) != "null" {
+		if err := json.Unmarshal(data, &reply); err != nil {
+			return checkinResult{}, fmt.Errorf("checkin parse: %w", err)
+		}
+	}
+	return checkinResult{Status: "checked", Credit: reply.Credit, StreakDays: reply.StreakDays}, nil
+}
+
+// dailyCheckin 保留原有 error-only 调用兼容性。
 func dailyCheckin(client *http.Client, realm string, cred wbauth.Credential) error {
-	_, err := billingMeterJSON(client, realm, cred, http.MethodPost, checkinMeterPaths(realm), map[string]any{})
-	return err
+	result, err := dailyCheckinWithResult(client, realm, cred)
+	if err != nil {
+		return err
+	}
+	if result.Status == "already" || result.Status == "pending" {
+		return errors.New(result.Message)
+	}
+	return nil
 }
 
 // billingMeterJSON 按 realm 候选路径发请求，404 时回落下一路径。

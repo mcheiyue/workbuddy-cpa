@@ -27,13 +27,17 @@ func TestBuildWakes_CheckinDualSlotsCN(t *testing.T) {
 	}
 }
 
-// TestBuildWakes_CheckinDualSlotsGlobalExcluded Global 两时点签到槽都不排（ref D4 防风控）。
-func TestBuildWakes_CheckinDualSlotsGlobalExcluded(t *testing.T) {
+// TestBuildWakes_CheckinDualSlotsGlobalIncluded Global 账号同样拥有两个签到槽。
+func TestBuildWakes_CheckinDualSlotsGlobalIncluded(t *testing.T) {
 	now := time.Date(2026, 9, 27, 8, 0, 0, 0, time.Local)
+	var hours []int
 	for _, w := range buildWakes(now, wbauth.RealmGlobal) {
 		if w.task.name == "checkin" {
-			t.Fatalf("global must not schedule checkin at hour %d", w.task.hour)
+			hours = append(hours, w.task.hour)
 		}
+	}
+	if len(hours) != 2 || hours[0] != 9 || hours[1] != 21 {
+		t.Fatalf("global checkin hours=%v, want [9 21]", hours)
 	}
 }
 
@@ -80,6 +84,10 @@ func TestRunCheckin_StoresQuotaSnapshot(t *testing.T) {
 		hostHTTPFn: func(_ string) (*http.Client, error) {
 			return &http.Client{Transport: &mockTransport{handler: func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
+				if strings.Contains(r.URL.Path, "checkin-activity-status") {
+					w.Write([]byte(`{"code":0,"msg":"","data":{"active":true,"today_checked_in":false}}`))
+					return
+				}
 				if strings.Contains(r.URL.Path, "daily-checkin") {
 					w.Write([]byte(`{"code":0,"msg":"","data":{}}`))
 					return
