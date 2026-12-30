@@ -33,7 +33,8 @@ const (
 	ErrTransport                       // 无 HTTP 响应的传输层失败（连接/DNS/读写中断），不罚账号
 	ErrGlobalQueue                     // 6020 全局排队，与账号无关，不罚账号
 	ErrStreamTruncated
-	ErrGatewayAuth // APISIX/OpenResty 拒绝，无法确认是账号凭据失效
+	ErrGatewayAuth    // APISIX/OpenResty 拒绝，无法确认是账号凭据失效
+	ErrSessionRevoked // 明确 Bearer challenge 证明会话已撤销
 )
 
 func (k ErrKind) String() string {
@@ -74,6 +75,8 @@ func (k ErrKind) String() string {
 		return "stream_truncated"
 	case ErrGatewayAuth:
 		return "gateway_auth"
+	case ErrSessionRevoked:
+		return "session_revoked"
 	default:
 		return "none"
 	}
@@ -171,6 +174,11 @@ func isAccountRestricted(body string) bool {
 // Classify 按 HTTP 状态码 + body 判定错误分类。
 // 判定顺序对齐 workbuddy2api Classify（ref: client.go）。
 func Classify(status int, body string, responseHeaders ...http.Header) ErrKind {
+	for _, headers := range responseHeaders {
+		if IsSessionRevoked(status, headers) {
+			return ErrSessionRevoked
+		}
+	}
 	if kind := classifyModelError(status, body); kind != ErrNone {
 		return kind
 	}

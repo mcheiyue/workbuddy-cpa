@@ -3,14 +3,18 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/mcheiyue/workbuddy-cpa/internal/wbauth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 )
+
+var errSessionRevoked = errors.New("Session has been revoked, please login again")
 
 // controlHTTPTimeout 控制面直连上游的超时。
 const controlHTTPTimeout = 30 * time.Second
@@ -53,6 +57,20 @@ func (r *hostHTTPResponse) UnmarshalJSON(data []byte) error {
 type hostRoundTripper struct {
 	callbackID string
 	call       func(string, any) (json.RawMessage, error)
+}
+
+type sessionRevokedRoundTripper struct{ next http.RoundTripper }
+
+func (t sessionRevokedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	token := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+	if sharedAuth401Gate.IsRevoked(token) {
+		return nil, errSessionRevoked
+	}
+	resp, err := t.next.RoundTrip(req)
+	if err == nil && wbauth.IsSessionRevoked(resp.StatusCode, resp.Header) {
+		sharedAuth401Gate.MarkRevoked(token)
+	}
+	return resp, err
 }
 
 func (t hostRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -102,7 +120,7 @@ func newHostHTTPClient(callbackID string) (*http.Client, error) {
 // 走宿主 HTTP 桥会被拒绝（host callback ID is not open），故直连。
 // 代价：绕过宿主代理配置；上游经 VPS 直连可达（2026-09-26 实测）。
 func newDirectControlClient() (*http.Client, error) {
-	return &http.Client{Timeout: controlHTTPTimeout}, nil
+	return &http.Client{Transport: sessionRevokedRoundTripper{next: http.DefaultTransport}, Timeout: controlHTTPTimeout}, nil
 }
 
 func newHostHTTPClientWithCall(callbackID string, call func(string, any) (json.RawMessage, error)) (*http.Client, error) {
@@ -112,7 +130,7 @@ func newHostHTTPClientWithCall(callbackID string, call func(string, any) (json.R
 	if call == nil {
 		return nil, fmt.Errorf("host callback is required")
 	}
-	return &http.Client{Transport: hostRoundTripper{callbackID: callbackID, call: call}}, nil
+	return &http.Client{Transport: sessionRevokedRoundTripper{next: hostRoundTripper{callbackID: callbackID, call: call}}}, nil
 }
 
 // isHostHTTPNotFoundError 报告错误是否为宿主 HTTP 404（宿主未实现 MethodHostHTTPDo）。

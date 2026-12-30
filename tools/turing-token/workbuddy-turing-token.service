@@ -1,0 +1,43 @@
+[Unit]
+Description=WorkBuddy host Turing token worker
+After=local-fs.target
+
+[Service]
+Type=simple
+User=workbuddy
+Group=workbuddy
+Environment=WINEPREFIX=/var/lib/workbuddy-turing
+EnvironmentFile=-/opt/workbuddy-turing/worker.env
+Environment=TURING_SDK_DIR=Z:/opt/workbuddy-turing/turing-sdk
+Environment=TURING_SDK_VERSION=5.13.2
+Environment=TURING_HANDOFF_DIR=Z:/run/workbuddy-turing/handoff
+Environment=TURING_TCP_HOST=127.0.0.1
+Environment=TURING_TCP_PORT=18631
+Environment=TURING_VARIANT_MARKER=cn
+Environment=TURING_ACCOUNT_CLASS=consumer
+RuntimeDirectory=workbuddy-turing
+RuntimeDirectoryMode=0750
+WorkingDirectory=/opt/workbuddy-turing
+ExecStart=/usr/bin/wine64 Z:/opt/workbuddy-turing/node/node.exe Z:/opt/workbuddy-turing/worker.js
+Restart=on-failure
+RestartSec=2s
+StandardOutput=null
+StandardError=null
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadOnlyPaths=/opt/workbuddy-turing
+ReadWritePaths=/run/workbuddy-turing /var/lib/workbuddy-turing
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

@@ -554,6 +554,51 @@ test('accounts: 状态摘要中文可读，原始错误码保留在可展开详�
   assert((await failure.locator('.status-detail').textContent()).includes('accounts unavailable'), '原始错误信息应保留在详情');
 });
 
+test('accounts: 上游撤销会话提示保留其他状态并随账号刷新消失', async (page) => {
+  await page.locator('#tasknav [data-view="accounts"]').click();
+  const availableAccount = mock.accounts.find((item) => item.auth_index === 'p1');
+  availableAccount.session_revoked = true;
+  await page.locator('#accountsRefresh').click();
+  await page.waitForFunction(() => document.querySelector('[data-account="p1"]')?.textContent.includes('登录会话已被上游撤销，请重新登录'));
+  const availableStatus = page.locator('[data-account="p1"] [data-label="状态"]');
+  assert(!(await availableStatus.locator('.badge').textContent()).includes('可用'), '仅撤销会话的账号不得显示可用');
+  assert((await availableStatus.locator('.badge').textContent()).includes('需重新登录'), '仅撤销会话应显示需重新登录状态');
+  assert((await availableStatus.textContent()).includes('登录会话已被上游撤销，请重新登录'), '账号状态应明确提示上游撤销会话');
+  assert(await textOf(page, '#accountsAvailable') === '0', '仅撤销会话的账号不得计入可用账号');
+
+  delete availableAccount.session_revoked;
+  await page.locator('#accountsRefresh').click();
+  await page.waitForFunction(() => !document.querySelector('[data-account="p1"]')?.textContent.includes('登录会话已被上游撤销'));
+  assert((await availableStatus.locator('.badge').textContent()).includes('可用'), '移除撤销字段后账号应恢复可用');
+  assert(await textOf(page, '#accountsAvailable') === '1', '移除撤销字段后账号应恢复计入可用账号');
+
+  const account = mock.accounts.find((item) => item.auth_index === 'p2');
+  account.session_revoked = true;
+  await page.locator('#accountsRefresh').click();
+  await page.waitForFunction(() => document.querySelector('[data-account="p2"]')?.textContent.includes('登录会话已被上游撤销，请重新登录'));
+  const status = page.locator('[data-account="p2"] [data-label="状态"]');
+  assert((await status.locator('.badge').textContent()).includes('连续失败 2 次'), '撤销会话不得覆盖已有连续失败状态');
+  assert((await status.textContent()).includes('登录会话已被上游撤销，请重新登录'), '账号状态应明确提示上游撤销会话');
+
+  await page.locator('[data-edit="p2"]').click();
+  await must(page, '#accountDialog[open]');
+  assert((await textOf(page, '#editIdentity')).includes('登录会话已被上游撤销，请重新登录'), '编辑器状态应显示撤销提示');
+  await page.locator('#accountCancel').click();
+
+  await page.locator('#tasknav [data-view="overview"]').click();
+  await page.locator('#overviewRefresh').click();
+  await page.waitForFunction(() => document.querySelector('#attentionBody')?.textContent.includes('登录会话已被上游撤销，请重新登录'));
+  const attentionText = await textOf(page, '#attentionBody');
+  assert((attentionText.match(/上游判定账号异常行为，已停止调用/g) || []).length === 1, '禁用原因不得重复显示: ' + attentionText);
+  assert((attentionText.match(/连续失败达到 3 次会自动停用/g) || []).length === 1, '连续失败语义应保留且只显示一次: ' + attentionText);
+  assert((attentionText.match(/登录会话已被上游撤销，请重新登录/g) || []).length === 1, '撤销会话提示应只显示一次: ' + attentionText);
+  delete account.session_revoked;
+  await page.locator('#tasknav [data-view="accounts"]').click();
+  await page.locator('#accountsRefresh').click();
+  await page.waitForFunction(() => !document.querySelector('[data-account="p2"]')?.textContent.includes('登录会话已被上游撤销'));
+  assert((await status.locator('.badge').textContent()).includes('连续失败 2 次'), '字段消失后原有状态应恢复显示');
+});
+
 test('account editor: 取消不写入、保存双字段、部分失败可解释', async (page) => {
   await page.locator('#tasknav [data-view="accounts"]').click();
   await must(page, '[data-edit="p1"]');

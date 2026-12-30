@@ -16,14 +16,22 @@ type auth401State struct {
 	until  time.Time
 }
 
+const maxRevokedTokens = 1024
+
 type Auth401Gate struct {
-	mu   sync.Mutex
-	byID map[string]auth401State
-	Now  func() time.Time
+	mu           sync.Mutex
+	byID         map[string]auth401State
+	revoked      map[[sha256.Size]byte]struct{}
+	revokedOrder [][sha256.Size]byte
+	Now          func() time.Time
 }
 
 func NewAuth401Gate() *Auth401Gate {
-	return &Auth401Gate{byID: make(map[string]auth401State), Now: time.Now}
+	return &Auth401Gate{
+		byID:    make(map[string]auth401State),
+		revoked: make(map[[sha256.Size]byte]struct{}),
+		Now:     time.Now,
+	}
 }
 
 func (g *Auth401Gate) now() time.Time {
@@ -31,6 +39,41 @@ func (g *Auth401Gate) now() time.Time {
 		return g.Now()
 	}
 	return time.Now()
+}
+
+// IsRevoked reports whether a non-empty access token was explicitly revoked.
+func (g *Auth401Gate) IsRevoked(accessToken string) bool {
+	if g == nil || accessToken == "" {
+		return false
+	}
+	fingerprint := sha256.Sum256([]byte(accessToken))
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	_, ok := g.revoked[fingerprint]
+	return ok
+}
+
+// MarkRevoked records only the bounded SHA-256 fingerprint of a non-empty token.
+func (g *Auth401Gate) MarkRevoked(accessToken string) {
+	if g == nil || accessToken == "" {
+		return
+	}
+	fingerprint := sha256.Sum256([]byte(accessToken))
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.revoked == nil {
+		g.revoked = make(map[[sha256.Size]byte]struct{})
+	}
+	if _, ok := g.revoked[fingerprint]; ok {
+		return
+	}
+	if len(g.revokedOrder) >= maxRevokedTokens {
+		oldest := g.revokedOrder[0]
+		delete(g.revoked, oldest)
+		g.revokedOrder = g.revokedOrder[1:]
+	}
+	g.revoked[fingerprint] = struct{}{}
+	g.revokedOrder = append(g.revokedOrder, fingerprint)
 }
 
 func (g *Auth401Gate) enter(authID, accessToken string) *ExecError {
@@ -82,10 +125,20 @@ func refreshAfterUnauthorized(ctx context.Context, cfg Config, req *ExecuteReque
 	before := req.Cred.AccessToken
 	refreshed, err := cfg.Refresh(ctx, req.AuthID, req.Cred)
 	if err != nil {
+		if cfg.Auth401Gate.IsRevoked(before) {
+			return nil, sessionRevokedError()
+		}
 		return nil, original
 	}
 	req.Cred = refreshed
+	if cfg.Auth401Gate.IsRevoked(refreshed.AccessToken) {
+		return nil, sessionRevokedError()
+	}
 	out, retryErr := attempt()
+	if retryErr != nil && retryErr.Kind == ErrSessionRevoked {
+		cfg.Auth401Gate.MarkRevoked(req.Cred.AccessToken)
+		return nil, sessionRevokedError()
+	}
 	if retryErr != nil && retryErr.Status == http.StatusUnauthorized && retryErr.Kind != ErrGatewayAuth {
 		cfg.Auth401Gate.suppressUntilMidnight(req.AuthID, before, req.Cred.AccessToken)
 		if guarded := cfg.Auth401Gate.enter(req.AuthID, req.Cred.AccessToken); guarded != nil {

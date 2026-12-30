@@ -13,7 +13,9 @@ func buildUpstreamRequest(ctx context.Context, req ExecuteRequest, body []byte) 
 	if err != nil {
 		return nil, &ExecError{Kind: ErrClient, Status: http.StatusBadRequest, Msg: "create request failed"}
 	}
-	BuildChatHeaders(httpReq, req.Cred, req.ConversationID, "", "")
+	if err := BuildChatHeadersWithContext(ctx, httpReq, req.Cred, req.ConversationID, "", ""); err != nil {
+		return nil, &ExecError{Kind: ErrTransport, Status: http.StatusBadGateway, Msg: "device token unavailable"}
+	}
 	return httpReq, nil
 }
 

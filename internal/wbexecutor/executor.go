@@ -17,6 +17,9 @@ import (
 // 本地聚合后返回合法 chat.completion JSON。
 // Execute 非流式执行（B2 降权接线：入口 fail-fast，出口记成败）。
 func Execute(ctx context.Context, cfg Config, req ExecuteRequest) ([]byte, *ExecError) {
+	if cfg.Auth401Gate != nil && cfg.Auth401Gate.IsRevoked(req.Cred.AccessToken) {
+		return nil, sessionRevokedError()
+	}
 	if e := cfg.Auth401Gate.enter(req.AuthID, req.Cred.AccessToken); e != nil {
 		return nil, e
 	}
@@ -95,12 +98,20 @@ func postWithBodyOnce(ctx context.Context, cfg Config, req ExecuteRequest, body 
 		return nil, execErr
 	}
 	defer resp.Body.Close()
+	if IsSessionRevoked(resp.StatusCode, resp.Header) {
+		cfg.Auth401Gate.MarkRevoked(req.Cred.AccessToken)
+		return nil, sessionRevokedError()
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return nil, &ExecError{Kind: ErrTransport, Status: http.StatusBadGateway, Msg: "read body failed"}
 	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw), resp.Header)
+		if kind == ErrSessionRevoked {
+			cfg.Auth401Gate.MarkRevoked(req.Cred.AccessToken)
+			return nil, sessionRevokedError()
+		}
 		return nil, &ExecError{Kind: kind, Status: resp.StatusCode, Msg: sanitizeMsg(truncateBody(raw)),
 			RetryAfterSec: retryAfterFor(string(raw), resp.Header.Get("Retry-After"), time.Now()),
 			Restricted:    isAccountRestricted(string(raw))}
@@ -124,6 +135,10 @@ func postWithStreamBody(ctx context.Context, cfg Config, req ExecuteRequest, bod
 	if handle.StatusCode >= 400 {
 		raw := drainStream(handle)
 		kind := Classify(handle.StatusCode, string(raw), handle.Headers)
+		if kind == ErrSessionRevoked {
+			cfg.Auth401Gate.MarkRevoked(req.Cred.AccessToken)
+			return nil, sessionRevokedError()
+		}
 		return nil, &ExecError{Kind: kind, Status: handle.StatusCode, Msg: sanitizeMsg(truncateBody(raw)),
 			RetryAfterSec: retryAfterFor(string(raw), handle.Headers.Get("Retry-After"), time.Now()),
 			Restricted:    isAccountRestricted(string(raw))}
@@ -215,6 +230,9 @@ func readMeaningfulByte(br *bufio.Reader) (byte, error) {
 // 数据到齐 [DONE] 即收尾。
 // ExecuteStream 流式执行（B2 降权接线：入口 fail-fast，头部结果记成败）。
 func ExecuteStream(ctx context.Context, cfg Config, req ExecuteRequest) *ExecError {
+	if cfg.Auth401Gate != nil && cfg.Auth401Gate.IsRevoked(req.Cred.AccessToken) {
+		return sessionRevokedError()
+	}
 	if e := cfg.Auth401Gate.enter(req.AuthID, req.Cred.AccessToken); e != nil {
 		return e
 	}
@@ -310,7 +328,11 @@ func streamWithBodyOnce(ctx context.Context, cfg Config, req ExecuteRequest, bod
 	defer handle.Close()
 	if handle.StatusCode >= 400 {
 		raw := drainStream(handle)
-		kind := Classify(handle.StatusCode, string(raw))
+		kind := Classify(handle.StatusCode, string(raw), handle.Headers)
+		if kind == ErrSessionRevoked {
+			cfg.Auth401Gate.MarkRevoked(req.Cred.AccessToken)
+			return sessionRevokedError()
+		}
 		return &ExecError{Kind: kind, Status: handle.StatusCode, Msg: sanitizeMsg(truncateBody(raw)),
 			RetryAfterSec: retryAfterFor(string(raw), handle.Headers.Get("Retry-After"), time.Now()),
 			Restricted:    isAccountRestricted(string(raw))}

@@ -19,6 +19,12 @@ func TestRefreshSuccess(t *testing.T) {
 		if got := r.Header.Get("X-Refresh-Token"); got != "oldRT" {
 			t.Errorf("X-Refresh-Token=%q, want oldRT", got)
 		}
+		if got := r.Header.Get("X-Domain"); got != "www.codebuddy.cn" {
+			t.Errorf("X-Domain=%q, want credential domain", got)
+		}
+		if got := r.Header.Get("X-Product"); got != "SaaS" {
+			t.Errorf("X-Product=%q, want SaaS", got)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(apiEnvelope{
 			Code: 0,
@@ -60,6 +66,12 @@ func TestRefreshNoRefreshToken(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "no refreshToken") {
 		t.Errorf("error=%q", err.Error())
+	}
+}
+
+func TestRefreshHeadersDomainFallsBackToOrigin(t *testing.T) {
+	if got, want := refreshHeaders(OriginCN, Credential{}).Get("X-Domain"), rpcDomain(OriginCN); got != want {
+		t.Fatalf("X-Domain=%q, want origin domain %q", got, want)
 	}
 }
 

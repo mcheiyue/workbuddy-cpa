@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/mcheiyue/workbuddy-cpa/internal/wbauth"
+	"github.com/mcheiyue/workbuddy-cpa/internal/wbdevice"
 	"github.com/mcheiyue/workbuddy-cpa/internal/wbexecutor"
 )
 
@@ -57,10 +59,16 @@ func doBillingJSON(client *http.Client, realm string, cred wbauth.Credential, me
 		req.Header.Set("Accept-Language", "zh-CN")
 	}
 	req.Header.Set("User-Agent", billingUserAgent(realm, path))
+	deviceToken, err := wbdevice.Resolve(context.Background(), realm, cred.EnterpriseID, cred.DeviceToken)
+	if err != nil {
+		return nil, err
+	}
 	if cred.UID != "" {
 		req.Header.Set("X-User-Id", cred.UID)
-		req.Header.Set("X-Machine-ID", wbexecutor.AccountStableID(cred.UID, "machine"))
-		req.Header.Set("X-Session-ID", wbexecutor.AccountStableID(cred.UID, "session"))
+		if deviceToken.Value == "" || !deviceToken.Dynamic {
+			req.Header.Set("X-Machine-ID", wbexecutor.AccountStableID(cred.UID, "machine"))
+			req.Header.Set("X-Session-ID", wbexecutor.AccountStableID(cred.UID, "session"))
+		}
 	}
 	if cred.EnterpriseID != "" {
 		req.Header.Set("X-Enterprise-Id", cred.EnterpriseID)
@@ -69,9 +77,7 @@ func doBillingJSON(client *http.Client, realm string, cred wbauth.Credential, me
 	if cred.Domain != "" {
 		req.Header.Set("X-Domain", cred.Domain)
 	}
-	if cred.DeviceToken != "" {
-		req.Header.Set("X-Device-Token", cred.DeviceToken)
-	}
+	wbdevice.Apply(req.Header, deviceToken)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -82,6 +88,9 @@ func doBillingJSON(client *http.Client, realm string, cred wbauth.Credential, me
 		return nil, fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode >= 400 {
+		if wbauth.IsSessionRevoked(resp.StatusCode, resp.Header) {
+			return nil, &upstreamError{status: resp.StatusCode, msg: "Session has been revoked, please login again"}
+		}
 		code, message := upstreamFailure(raw, cred)
 		return nil, &upstreamError{status: resp.StatusCode, code: code, msg: message}
 	}

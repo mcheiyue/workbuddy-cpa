@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/mcheiyue/workbuddy-cpa/internal/wbauth"
 	"github.com/mcheiyue/workbuddy-cpa/internal/wbexecutor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -123,9 +124,16 @@ func closeHostHTTPStream(callbackID, streamID string, call func(string, any) (js
 
 func makeHostStreamDoer(callbackID string) wbexecutor.StreamDoer {
 	return func(_ context.Context, method, url string, header http.Header, body []byte) (wbexecutor.StreamHandle, error) {
+		token := strings.TrimPrefix(header.Get("Authorization"), "Bearer ")
+		if sharedAuth401Gate.IsRevoked(token) {
+			return wbexecutor.StreamHandle{}, errSessionRevoked
+		}
 		resp, err := hostHTTPDoStream(callbackID, method, url, header, body, callHostJSON)
 		if err != nil {
 			return wbexecutor.StreamHandle{}, err
+		}
+		if wbauth.IsSessionRevoked(resp.StatusCode, resp.Headers) {
+			sharedAuth401Gate.MarkRevoked(token)
 		}
 		sid := resp.StreamID
 		return wbexecutor.StreamHandle{

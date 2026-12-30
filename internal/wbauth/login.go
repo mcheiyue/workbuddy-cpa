@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mcheiyue/workbuddy-cpa/internal/wbdevice"
 )
 
 // apiEnvelope 是上游 {code,msg,data} 信封。
@@ -59,7 +61,7 @@ func doJSONRaw(ctx context.Context, client *http.Client, method, url string, hea
 		return apiEnvelope{}, fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode >= 400 {
-		return apiEnvelope{}, &upstreamHTTPError{status: resp.StatusCode}
+		return apiEnvelope{}, &upstreamHTTPError{status: resp.StatusCode, headers: resp.Header.Clone()}
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -78,8 +80,18 @@ type StartResult struct {
 // 空值或未知 origin 保持 CN 默认行为。
 func Start(ctx context.Context, client *http.Client, baseURL, origin string) (StartResult, error) {
 	platform, _, version := loginSiteForOrigin(origin)
+	realm := RealmGlobal
+	if !strings.Contains(strings.ToLower(origin), "workbuddy.ai") {
+		realm = RealmCN
+	}
+	deviceToken, err := wbdevice.Resolve(ctx, realm, "", configuredLoginDeviceToken(""))
+	if err != nil {
+		return StartResult{}, err
+	}
+	headers := stateHeaders(origin)
+	wbdevice.Apply(headers, deviceToken)
 	data, err := doJSON(ctx, client, http.MethodPost,
-		baseURL+"/v2/plugin/auth/state?platform="+platform, stateHeaders(origin), []byte("{}"))
+		baseURL+"/v2/plugin/auth/state?platform="+platform, headers, []byte("{}"))
 	if err != nil {
 		return StartResult{}, fmt.Errorf("auth state: %w", err)
 	}
@@ -203,15 +215,17 @@ func firstNonEmpty(values ...string) string {
 
 // Poll 轮询登录状态：GET /v2/plugin/auth/token + /v2/plugin/login/account。
 func Poll(ctx context.Context, client *http.Client, baseURL, origin, realm, state string) (PollResult, error) {
-	pollOrigin := RealmOrigin(ResolveRealm(realm, ""))
+	pollOriginRealm := ResolveRealm(realm, "")
+	pollOrigin := RealmOrigin(pollOriginRealm)
 
 	// token 端点只把官方 RetryFetchToken 视为 pending；未知业务码保留旧的
 	// pending 兼容行为，已知终态码必须返回错误，避免永久轮询。
-	deviceToken := configuredLoginDeviceToken("")
-	tokHeaders := tokenHeaders(pollOrigin)
-	if deviceToken != "" {
-		tokHeaders.Set("X-Device-Token", deviceToken)
+	deviceToken, err := wbdevice.Resolve(ctx, pollOriginRealm, "", configuredLoginDeviceToken(""))
+	if err != nil {
+		return PollResult{}, err
 	}
+	tokHeaders := tokenHeaders(pollOrigin)
+	wbdevice.Apply(tokHeaders, deviceToken)
 	env, err := doJSONRaw(ctx, client, http.MethodGet,
 		baseURL+"/v2/plugin/auth/token?state="+state, tokHeaders, nil)
 	if err != nil {
@@ -236,11 +250,13 @@ func Poll(ctx context.Context, client *http.Client, baseURL, origin, realm, stat
 	}
 
 	// account 端点拿 uid/nickname（带 Bearer；与 token 端点使用不同头集）。
-	deviceToken = resolveLoginDeviceToken(firstNonEmpty(tok.DeviceToken, tok.DeviceTokenSnake), "")
-	acctH := accountHeaders(pollOrigin, tok.AccessToken)
-	if deviceToken != "" {
-		acctH.Set("X-Device-Token", deviceToken)
+	upstreamDeviceToken := cleanLoginDeviceToken(firstNonEmpty(tok.DeviceToken, tok.DeviceTokenSnake))
+	deviceToken, err = wbdevice.Resolve(ctx, pollOriginRealm, "", resolveLoginDeviceToken(upstreamDeviceToken, ""))
+	if err != nil {
+		return PollResult{}, err
 	}
+	acctH := accountHeaders(pollOrigin, tok.AccessToken)
+	wbdevice.Apply(acctH, deviceToken)
 	var acct struct {
 		UID          string `json:"uid"`
 		EnterpriseID string `json:"enterpriseId"`
@@ -251,7 +267,15 @@ func Poll(ctx context.Context, client *http.Client, baseURL, origin, realm, stat
 		_ = json.Unmarshal(acctRaw, &acct)
 	}
 
-	deviceToken = resolveLoginDeviceToken(firstNonEmpty(tok.DeviceToken, tok.DeviceTokenSnake), acct.UID)
+	deviceToken, err = wbdevice.Resolve(ctx, pollOriginRealm, acct.EnterpriseID,
+		resolveLoginDeviceToken(upstreamDeviceToken, acct.UID))
+	if err != nil {
+		return PollResult{}, err
+	}
+	persistedDeviceToken := resolveLoginDeviceToken(upstreamDeviceToken, acct.UID)
+	if deviceToken.Dynamic && upstreamDeviceToken == "" {
+		persistedDeviceToken = ""
+	}
 	cred := Credential{
 		AccessToken:  tok.AccessToken,
 		RefreshToken: tok.RefreshToken,
@@ -260,7 +284,7 @@ func Poll(ctx context.Context, client *http.Client, baseURL, origin, realm, stat
 		UID:          acct.UID,
 		EnterpriseID: acct.EnterpriseID,
 		Nickname:     acct.Nickname,
-		DeviceToken:  deviceToken,
+		DeviceToken:  persistedDeviceToken,
 	}
 	if tok.ExpiresIn > 0 {
 		cred.ExpiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()

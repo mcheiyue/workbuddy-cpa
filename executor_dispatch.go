@@ -232,7 +232,7 @@ func buildExecuteRequest(req rpcExecutorRequest) (wbexecutor.ExecuteRequest, err
 			DeviceToken:  cred.DeviceToken,
 			EnterpriseID: cred.EnterpriseID,
 			Domain:       cred.Domain,
-			Realm:        cred.Realm,
+			Realm:        realm,
 		},
 	}, nil
 }

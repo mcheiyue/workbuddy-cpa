@@ -33,6 +33,10 @@ func handleAuthMethod(method string, raw []byte) ([]byte, error) {
 		result, err = handleAuthRefresh(ctx, raw)
 	}
 	if err != nil {
+		var revoked wbauth.SessionRevokedError
+		if errors.As(err, &revoked) || errors.Is(err, errSessionRevoked) {
+			return errorEnvelopeStatus("session_revoked", "Session has been revoked, please login again", http.StatusBadGateway), nil
+		}
 		var rejected *wbauth.RefreshRejectedError
 		if errors.As(err, &rejected) {
 			return errorEnvelopeStatus("refresh_token_invalidated", err.Error(), http.StatusUnauthorized), nil

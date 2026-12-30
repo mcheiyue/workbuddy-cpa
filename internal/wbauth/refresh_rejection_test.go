@@ -11,8 +11,8 @@ import (
 	"time"
 )
 
-// 上游 HTTP 401 是明确拒绝：必须保留类型化错误供 RPC 边界映射终止码。
-func TestRefreshHTTP401ReturnsTypedRejection(t *testing.T) {
+// 裸 HTTP 401（包括网关 HTML/通用 unauthorized）不能证明 refresh token 已失效。
+func TestRefreshHTTP401StaysGeneric(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
@@ -26,22 +26,33 @@ func TestRefreshHTTP401ReturnsTypedRejection(t *testing.T) {
 		t.Fatal("expected error")
 	}
 	var rejected *RefreshRejectedError
-	if !errors.As(err, &rejected) {
-		t.Fatalf("err=%T %v, want *RefreshRejectedError", err, err)
-	}
-	if rejected.HTTPStatus != http.StatusUnauthorized {
-		t.Errorf("HTTPStatus=%d, want 401", rejected.HTTPStatus)
+	if errors.As(err, &rejected) {
+		t.Fatalf("generic HTTP 401 mapped to terminal rejection: %v", err)
 	}
 	if strings.Contains(err.Error(), "at_secret_value_12345") || strings.Contains(err.Error(), "rt_secret_value_67890") {
 		t.Errorf("rejection leaks token: %q", err.Error())
 	}
 }
 
-// 业务码 12153（refresh token 失效）即使 HTTP 200 也是终止拒绝，且消息仍脱敏。
+func TestRefreshExplicitSessionRevocationIsTerminal(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Add("WWW-Authenticate", `Bearer error="invalid_token", error_description="Session has been revoked, please login again"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	_, err := Refresh(context.Background(), srv.Client(), srv.URL, OriginCN, Credential{AccessToken: "at", RefreshToken: "rt"})
+	var revoked SessionRevokedError
+	if !errors.As(err, &revoked) || !strings.Contains(err.Error(), "Session has been revoked") {
+		t.Fatalf("err=%v, want sanitized terminal revocation", err)
+	}
+}
+
+// 12153 + 明确 invalid_grant 判词才是终止拒绝，且消息仍脱敏。
 func TestRefreshBusinessCode12153ReturnsTypedRejection(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 12153, Msg: "refresh token invalid: rt_secret_value_67890"})
+		_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 12153, Msg: "invalid_grant: refresh token revoked rt_secret_value_67890"})
 	}))
 	defer srv.Close()
 
@@ -79,6 +90,9 @@ func TestRefreshNonTerminalFailuresStayGeneric(t *testing.T) {
 		{"unknown-business-code", http.StatusOK, `{"code":12000,"msg":"boom"}`},
 		{"incidental-12153-in-message", http.StatusOK, `{"code":12000,"msg":"see 12153"}`},
 		{"12153-text-without-business-code", http.StatusOK, `{"code":0,"msg":"12153","data":{}}`},
+		{"12153-without-terminal-verdict", http.StatusOK, `{"code":12153,"msg":"refresh temporarily rejected"}`},
+		{"http401-html-gateway", http.StatusUnauthorized, `<html><title>401 Authorization Required</title><hr>openresty Powered by APISIX</html>`},
+		{"http401-generic-json", http.StatusUnauthorized, `{"code":401,"msg":"unauthorized"}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

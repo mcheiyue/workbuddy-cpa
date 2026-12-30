@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mcheiyue/workbuddy-cpa/internal/wbauth"
+	"github.com/mcheiyue/workbuddy-cpa/internal/wbexecutor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -25,7 +26,7 @@ func swapDeadCounter(t *testing.T) *deadCounter {
 func dead12153Client(_ string) (*http.Client, error) {
 	return &http.Client{Transport: &mockTransport{handler: func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"code":12153,"msg":"session dead","data":null}`))
+		w.Write([]byte(`{"code":12153,"msg":"invalid_grant: session dead","data":null}`))
 	}}}, nil
 }
 
@@ -208,5 +209,35 @@ func TestAccountsHandlerReportsDisabledState(t *testing.T) {
 	}
 	if a2.DeadCount != 1 {
 		t.Fatalf("dn2 dead_count=%d, want 1", a2.DeadCount)
+	}
+}
+
+func TestAccountsHandlerReportsRevokedSession(t *testing.T) {
+	oldGate := sharedAuth401Gate
+	sharedAuth401Gate = wbexecutor.NewAuth401Gate()
+	sharedAuth401Gate.MarkRevoked("test-access")
+	t.Cleanup(func() { sharedAuth401Gate = oldGate })
+	svc := &managementService{hostCall: func(method string, _ any) (json.RawMessage, error) {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.RawMessage(`{"files":[{"auth_index":"revoked","provider":"workbuddy","name":"workbuddy.json"}]}`), nil
+		case pluginabi.MethodHostAuthGet:
+			return json.Marshal(pluginapi.HostAuthGetResponse{AuthIndex: "revoked", JSON: []byte(`{"auth":{"accessToken":"test-access","realm":"cn"},"account":{"uid":"test-user"}}`)})
+		default:
+			return nil, errUnexpectedMethod
+		}
+	}}
+	resp, err := svc.accountsHandler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		Accounts []managementAccount `json:"accounts"`
+	}
+	if err := json.Unmarshal(resp.Body, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Accounts) != 1 || !out.Accounts[0].SessionRevoked {
+		t.Fatalf("accounts=%+v, want revoked session surfaced", out.Accounts)
 	}
 }

@@ -89,6 +89,7 @@ func (s *managementService) accountsHandler() (pluginapi.ManagementResponse, err
 					cred, perr := wbauth.Parse(auth.JSON)
 					if perr == nil {
 						acct.UIDTail = uidTail(cred.UID)
+						acct.SessionRevoked = sharedAuth401Gate.IsRevoked(cred.AccessToken)
 						acct.Realm = wbauth.ResolveRealm(cred.Realm, cred.Domain)
 						if cred.ExpiresAt > 0 {
 							acct.ExpiresAt = time.Unix(cred.ExpiresAt, 0).Format("2006-01-02 15:04:05")
@@ -158,7 +159,7 @@ func (s *managementService) modelsHandler() (pluginapi.ManagementResponse, error
 			continue
 		}
 		realm := wbauth.ResolveRealm(cred.Realm, cred.Domain)
-		modelsList, merr := wbmodels.FetchAndRegister(context.Background(), client, realm, cred.AccessToken, file.AuthIndex, defaultRegistry)
+		modelsList, merr := wbmodels.FetchAndRegisterWithCredential(context.Background(), client, realm, cred, file.AuthIndex, defaultRegistry)
 		if merr != nil {
 			continue
 		}

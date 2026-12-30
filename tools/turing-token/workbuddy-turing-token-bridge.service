@@ -1,0 +1,35 @@
+[Unit]
+Description=WorkBuddy Turing token Unix socket bridge
+Requires=workbuddy-turing-token.service
+After=workbuddy-turing-token.service
+
+[Service]
+Type=simple
+User=workbuddy
+Group=workbuddy
+EnvironmentFile=/opt/workbuddy-turing/worker.env
+RuntimeDirectory=workbuddy-turing
+RuntimeDirectoryMode=0750
+ExecStart=/usr/bin/python3 /opt/workbuddy-turing/bridge.py
+Restart=on-failure
+RestartSec=2s
+StandardOutput=null
+StandardError=null
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadOnlyPaths=/opt/workbuddy-turing
+ReadWritePaths=/run/workbuddy-turing
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

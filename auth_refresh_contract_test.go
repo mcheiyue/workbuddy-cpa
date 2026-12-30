@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mcheiyue/workbuddy-cpa/internal/wbexecutor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -158,8 +159,7 @@ func TestAuthRefreshMapsRejectionToTerminalEnvelope(t *testing.T) {
 		status int
 		body   string
 	}{
-		{"upstream-http-401", http.StatusUnauthorized, `{"code":401,"msg":"unauthorized"}`},
-		{"business-code-12153", http.StatusOK, `{"code":12153,"msg":"refresh token invalid"}`},
+		{"business-code-12153-invalid-grant", http.StatusOK, `{"code":12153,"msg":"invalid_grant: refresh token revoked"}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -184,6 +184,47 @@ func TestAuthRefreshMapsRejectionToTerminalEnvelope(t *testing.T) {
 	}
 }
 
+func TestAuthRefreshSessionRevocationIsNotRefreshTokenInvalidation(t *testing.T) {
+	oldGate := sharedAuth401Gate
+	sharedAuth401Gate = wbexecutor.NewAuth401Gate()
+	t.Cleanup(func() { sharedAuth401Gate = oldGate })
+	oldOps, oldCall := ops, hostJSONCall
+	ops = &opsTicker{now: time.Now, listAccountsFn: func() []accountInfo { return nil }}
+	t.Cleanup(func() { ops.stop(); ops = oldOps; hostJSONCall = oldCall })
+	var calls int
+	hostJSONCall = func(method string, _ any) (json.RawMessage, error) {
+		if method != pluginabi.MethodHostHTTPDo {
+			return nil, errUnexpectedMethod
+		}
+		calls++
+		return json.Marshal(hostHTTPResponse{
+			StatusCode: http.StatusUnauthorized,
+			Headers:    http.Header{"WWW-Authenticate": {`Bearer error="invalid_token", error_description="Session has been revoked, please login again"`}},
+		})
+	}
+	raw, err := json.Marshal(rpcAuthRefreshRequest{
+		AuthRefreshRequest: pluginapi.AuthRefreshRequest{AuthID: "revoked-session", StorageJSON: []byte(contractStorageJSON)},
+		HostCallbackID:     "cb-contract",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := handleAuthMethod(pluginabi.MethodAuthRefresh, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env pluginabi.Envelope
+	if err := json.Unmarshal(result, &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.OK || env.Error == nil || env.Error.Code != "session_revoked" || env.Error.HTTPStatus != http.StatusBadGateway {
+		t.Fatalf("envelope=%+v, want non-retryable session_revoked 502", env)
+	}
+	if calls != 1 {
+		t.Fatalf("upstream refresh calls=%d, want 1", calls)
+	}
+}
+
 // 403/5xx/非法 JSON 必须保持普通 auth_error 且无 HTTP 状态，宿主据此走可重试分支。
 func TestAuthRefreshNonTerminalStaysAuthError(t *testing.T) {
 	cases := []struct {
@@ -192,8 +233,11 @@ func TestAuthRefreshNonTerminalStaysAuthError(t *testing.T) {
 		body   string
 	}{
 		{"http403", http.StatusForbidden, `{"code":12153,"msg":"forbidden"}`},
+		{"http401-gateway-html", http.StatusUnauthorized, `<html><title>401 Authorization Required</title><hr>openresty Powered by APISIX</html>`},
+		{"http401-generic", http.StatusUnauthorized, `{"code":401,"msg":"unauthorized"}`},
 		{"http500", http.StatusInternalServerError, `oops`},
 		{"invalid-json", http.StatusOK, `not json`},
+		{"12153-without-terminal-verdict", http.StatusOK, `{"code":12153,"msg":"refresh temporarily rejected"}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

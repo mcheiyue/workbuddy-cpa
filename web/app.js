@@ -230,13 +230,16 @@
     if (account.disabled) return '<span class="badge danger">已禁用</span>';
     if (noteProtected(account)) return '<span class="badge warn">受限</span>';
     if (account.dead_count) return '<span class="badge warn">连续失败 ' + esc(account.dead_count) + ' 次</span>';
+    if (account.session_revoked === true) return '<span class="badge warn">需重新登录</span>';
     return '<span class="badge ok">可用</span>';
   }
 
   function statusNote(account) {
-    if (account.disabled) return '<small class="badge-note">' + esc(statusReasonText(account.disabled_reason) || '原因未识别') + '</small>';
-    if (noteProtected(account)) return '<small class="badge-note">上游限制账号异常行为</small>';
-    return '';
+    var notes = [];
+    if (account.disabled) notes.push(statusReasonText(account.disabled_reason) || '原因未识别');
+    else if (noteProtected(account)) notes.push('上游限制账号异常行为');
+    if (account.session_revoked === true) notes.push('登录会话已被上游撤销，请重新登录');
+    return notes.map(function (note) { return '<small class="badge-note">' + esc(note) + '</small>'; }).join('');
   }
 
   function statusDetail(account) {
@@ -271,7 +274,7 @@
 
   function renderAccountSummary() {
     var total = state.accounts.length;
-    var available = state.accounts.filter(function (account) { return !noteProtected(account) && !account.dead_count; }).length;
+    var available = state.accounts.filter(function (account) { return !noteProtected(account) && !account.dead_count && account.session_revoked !== true; }).length;
     $('accountsTotal').textContent = String(total);
     $('accountsAvailable').textContent = String(available);
     $('accountsAttention').textContent = String(total - available);
@@ -351,7 +354,7 @@
     $('editIdentity').innerHTML =
       '<span class="avatar" aria-hidden="true">' + esc(initials(account)) + '</span>' +
       '<div class="identity-copy"><strong>' + esc(displayName(account)) + '</strong><small>' + esc(accountMeta(account)) + '</small></div>' +
-      '<div class="identity-status">' + accountStatus(account) + '</div>';
+      '<div class="identity-status">' + accountStatus(account) + statusNote(account) + '</div>';
     var details = [
       ['UID 尾号', account.uid_tail || '—'],
       ['授权索引', account.auth_index || '—'],
@@ -919,13 +922,13 @@
 
   function renderAttention(accounts) {
     var host = $('attentionBody');
-    var attention = accounts.filter(function (account) { return noteProtected(account) || account.dead_count; });
-    if (!attention.length) { panelEmpty(host, '没有需要处理的账号', '当前没有被禁用、受限或连续失败的账号。'); return; }
+    var attention = accounts.filter(function (account) { return noteProtected(account) || account.dead_count || account.session_revoked === true; });
+    if (!attention.length) { panelEmpty(host, '没有需要处理的账号', '当前没有被禁用、受限、会话撤销或连续失败的账号。'); return; }
     panel(host, 'ready', '<ul class="attention-list">' + attention.map(function (account) {
-      var reason = account.disabled
-        ? (statusReasonText(account.disabled_reason) || '原因未识别')
-        : (noteProtected(account) ? '上游限制账号异常行为' : '连续失败达到 3 次会自动停用');
-      return '<li><div><strong>' + esc(displayName(account)) + '</strong><small>' + esc(reason) + '</small>' + statusDetail(account) + '</div>' + accountStatus(account) + '</li>';
+      var reason = !account.disabled && !noteProtected(account) && account.dead_count
+        ? '连续失败达到 3 次会自动停用'
+        : '';
+      return '<li><div><strong>' + esc(displayName(account)) + '</strong>' + statusNote(account) + (reason ? '<small>' + esc(reason) + '</small>' : '') + statusDetail(account) + '</div>' + accountStatus(account) + '</li>';
     }).join('') + '</ul>');
   }
 

@@ -1,12 +1,15 @@
 package wbexecutor
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/mcheiyue/workbuddy-cpa/internal/wbdevice"
 )
 
 const (
@@ -22,6 +25,12 @@ const (
 // BuildChatHeaders 在 req 上设置 WorkBuddy chat 出站所需的全部请求头。
 // ref: workbuddy2api/internal/upstream/headers.go ChatHeaders + CommonHeaders
 func BuildChatHeaders(req *http.Request, cred Credential, conversationID, messageID, traceID string) {
+	_ = BuildChatHeadersWithContext(context.Background(), req, cred, conversationID, messageID, traceID)
+}
+
+// BuildChatHeadersWithContext is the context-aware variant used by real
+// outbound requests so a required host token failure stops before network I/O.
+func BuildChatHeadersWithContext(ctx context.Context, req *http.Request, cred Credential, conversationID, messageID, traceID string) error {
 	h := req.Header
 	h.Set("Content-Type", "application/json")
 	h.Set("Accept", "application/json, text/event-stream")
@@ -78,10 +87,11 @@ func BuildChatHeaders(req *http.Request, cred Credential, conversationID, messag
 	h.Set("X-IDE-Type", "WorkBuddy")
 	h.Set("X-IDE-Version", clientVersion)
 	h.Set("X-Product", "WorkBuddy")
-	// X-Device-Token（有才设）。
-	if cred.DeviceToken != "" {
-		h.Set("X-Device-Token", cred.DeviceToken)
+	deviceToken, err := wbdevice.Resolve(ctx, cred.Realm, cred.EnterpriseID, cred.DeviceToken)
+	if err != nil {
+		return err
 	}
+	wbdevice.Apply(h, deviceToken)
 	// 会话头族。
 	if conversationID != "" {
 		h.Set("X-Conversation-ID", conversationID)
@@ -114,11 +124,13 @@ func BuildChatHeaders(req *http.Request, cred Credential, conversationID, messag
 		",workbuddy.client_platform=pc"+
 		",codebuddy.conversation_request_id="+h.Get("X-Conversation-Request-ID")+
 		",x-agent-intent=craft")
-	// X-Machine-ID / X-Session-ID：按 uid 稳定派生。
-	if cred.UID != "" {
+	// X-Machine-ID / X-Session-ID：按 uid 稳定派生。带设备令牌时，
+	// worker 已提供官方设备证明，不能再叠加合成设备 ID。
+	if cred.UID != "" && (deviceToken.Value == "" || !deviceToken.Dynamic) {
 		h.Set("X-Machine-ID", deriveAccountStableID(cred.UID, "machine"))
 		h.Set("X-Session-ID", deriveAccountStableID(cred.UID, "session"))
 	}
+	return nil
 }
 
 func originRefererFor(realm string) string {

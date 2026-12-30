@@ -24,12 +24,13 @@ func TestRunKeepaliveRenewalRejectionPreservesAccessState(t *testing.T) {
 		wantDisabled bool
 		wantTerminal bool
 	}{
-		{"unexpired", now.Add(time.Hour).Unix(), 0, 200, `{"code":12153,"msg":"session dead"}`, false, true},
-		{"expired", now.Add(-time.Second).Unix(), 0, 200, `{"code":12153,"msg":"session dead"}`, true, true},
-		{"unknown", 0, 0, 200, `{"code":12153,"msg":"session dead"}`, true, true},
-		{"prior access rejection", now.Add(time.Hour).Unix(), 1, 200, `{"code":12153,"msg":"session dead"}`, true, true},
-		{"already disabled", now.Add(time.Hour).Unix(), 3, 200, `{"code":12153,"msg":"session dead"}`, true, true},
-		{"http401", now.Add(time.Hour).Unix(), 0, 401, `{}`, false, true},
+		{"unexpired", now.Add(time.Hour).Unix(), 0, 200, `{"code":12153,"msg":"invalid_grant: refresh token revoked"}`, false, true},
+		{"expired", now.Add(-time.Second).Unix(), 0, 200, `{"code":12153,"msg":"invalid_grant: refresh token revoked"}`, true, true},
+		{"unknown", 0, 0, 200, `{"code":12153,"msg":"invalid_grant: refresh token revoked"}`, true, true},
+		{"prior access rejection", now.Add(time.Hour).Unix(), 1, 200, `{"code":12153,"msg":"invalid_grant: refresh token revoked"}`, true, true},
+		{"already disabled", now.Add(time.Hour).Unix(), 3, 200, `{"code":12153,"msg":"invalid_grant: refresh token revoked"}`, true, true},
+		{"http401", now.Add(time.Hour).Unix(), 0, 401, `{}`, false, false},
+		{"ambiguous 12153", now.Add(-time.Second).Unix(), 0, 200, `{"code":12153,"msg":"session dead"}`, false, false},
 		{"transient", now.Add(time.Hour).Unix(), 0, 503, `{}`, false, false},
 		{"incidental code", 0, 0, 200, `{"code":12000,"msg":"see 12153"}`, false, false},
 	}

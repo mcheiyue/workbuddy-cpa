@@ -64,7 +64,7 @@ func modelsForAuth(ctx context.Context, raw []byte) (pluginapi.ModelResponse, er
 	if authID == "" {
 		authID = wbmodels.AuthIDFromCredential(cred)
 	}
-	models, err := wbmodels.FetchAndRegister(ctx, client, realm, cred.AccessToken, authID, defaultRegistry)
+	models, err := wbmodels.FetchAndRegisterWithCredential(ctx, client, realm, cred, authID, defaultRegistry)
 	if err != nil {
 		return pluginapi.ModelResponse{}, err
 	}

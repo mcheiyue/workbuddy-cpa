@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/mcheiyue/workbuddy-cpa/internal/wbauth"
+	"github.com/mcheiyue/workbuddy-cpa/internal/wbdevice"
 )
 
 const v3ConfigPath = "/v3/config"
@@ -51,6 +52,10 @@ func FetchConfig(ctx context.Context, doer Doer, realm, accessToken string) ([]b
 
 // fetchConfigWithUA 用指定 UA 发起 GET /v3/config。
 func fetchConfigWithUA(ctx context.Context, doer Doer, realm, accessToken, userAgent string) ([]byte, error) {
+	return fetchConfigWithCredential(ctx, doer, realm, wbauth.Credential{AccessToken: accessToken}, userAgent)
+}
+
+func fetchConfigWithCredential(ctx context.Context, doer Doer, realm string, cred wbauth.Credential, userAgent string) ([]byte, error) {
 	base := wbauth.RealmBase(realm)
 	url := base + v3ConfigPath
 
@@ -58,13 +63,18 @@ func fetchConfigWithUA(ctx context.Context, doer Doer, realm, accessToken, userA
 	if err != nil {
 		return nil, fmt.Errorf("v3_config_request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Authorization", "Bearer "+cred.AccessToken)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	origin := wbauth.RealmOrigin(realm)
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Referer", origin+"/")
 	req.Header.Set("User-Agent", userAgent)
+	deviceToken, err := wbdevice.Resolve(ctx, realm, cred.EnterpriseID, cred.DeviceToken)
+	if err != nil {
+		return nil, err
+	}
+	wbdevice.Apply(req.Header, deviceToken)
 
 	resp, err := doer.Do(req)
 	if err != nil {
@@ -120,10 +130,53 @@ func FetchAndParse(ctx context.Context, doer Doer, realm, accessToken string) ([
 	return merged, nil
 }
 
+// FetchAndParseWithCredential is the credential-aware form used by the CPA
+// model hook so a domestic worker token can be attached without persisting it.
+func FetchAndParseWithCredential(ctx context.Context, doer Doer, realm string, cred wbauth.Credential) ([]ModelInfo, error) {
+	uas := catalogUserAgentsFor(realm)
+	merged := make([]ModelInfo, 0, 64)
+	seen := make(map[string]struct{}, 64)
+	var firstErr error
+	ok := 0
+	for _, ua := range uas {
+		raw, err := fetchConfigWithCredential(ctx, doer, realm, cred, ua)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		models, perr := parseConfigModels(raw)
+		if perr != nil {
+			if firstErr == nil {
+				firstErr = perr
+			}
+			continue
+		}
+		ok++
+		for _, m := range models {
+			if _, dup := seen[m.ID]; dup {
+				continue
+			}
+			seen[m.ID] = struct{}{}
+			merged = append(merged, m)
+		}
+	}
+	if ok == 0 {
+		return nil, firstErr
+	}
+	return merged, nil
+}
+
 // FetchAndRegister 获取目录、构建映射、注册到 Registry 并返回 ModelInfo 列表。
 // authID 用于 per-AuthID 隔离。
 func FetchAndRegister(ctx context.Context, doer Doer, realm, accessToken, authID string, reg *Registry) ([]ModelInfo, error) {
-	models, err := FetchAndParse(ctx, doer, realm, accessToken)
+	return FetchAndRegisterWithCredential(ctx, doer, realm, wbauth.Credential{AccessToken: accessToken}, authID, reg)
+}
+
+// FetchAndRegisterWithCredential is the credential-aware model hook.
+func FetchAndRegisterWithCredential(ctx context.Context, doer Doer, realm string, cred wbauth.Credential, authID string, reg *Registry) ([]ModelInfo, error) {
+	models, err := FetchAndParseWithCredential(ctx, doer, realm, cred)
 	if err != nil {
 		if snapshot, ok := reg.modelSnapshot(authID); ok {
 			return snapshot, nil

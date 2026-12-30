@@ -47,6 +47,8 @@ func classifyExecutorError(err error) *executorFailure {
 			// CPA checks HTTP 401 before its error code and would refresh this auth.
 			status = http.StatusBadGateway
 			message = "upstream gateway_auth"
+		case wbexecutor.ErrSessionRevoked:
+			status = http.StatusBadGateway
 		}
 		return &executorFailure{
 			code:       code,

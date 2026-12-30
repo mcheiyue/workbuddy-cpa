@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mcheiyue/workbuddy-cpa/internal/wbdevice"
 )
 
 // RefreshResult 是 refresh 的返回值。
@@ -24,15 +26,27 @@ func Refresh(ctx context.Context, client *http.Client, baseURL, origin string, c
 		return RefreshResult{}, fmt.Errorf("no refreshToken")
 	}
 	h := refreshHeaders(origin, cred)
+	deviceToken, err := wbdevice.Resolve(ctx, ResolveRealm(cred.Realm, cred.Domain), cred.EnterpriseID, cred.DeviceToken)
+	if err != nil {
+		return RefreshResult{}, err
+	}
+	wbdevice.Apply(h, deviceToken)
 
 	env, err := doJSONRaw(ctx, client, http.MethodPost,
 		baseURL+"/v2/plugin/auth/token/refresh", h, nil)
 	if err != nil {
-		return RefreshResult{}, sanitizeError(refreshFailure(err), cred)
+		if strings.Contains(err.Error(), sessionRevokedDescription) {
+			return RefreshResult{}, SessionRevokedError{}
+		}
+		var upstream *upstreamHTTPError
+		if errors.As(err, &upstream) && IsSessionRevoked(upstream.status, upstream.headers) {
+			return RefreshResult{}, SessionRevokedError{}
+		}
+		return RefreshResult{}, sanitizeError(err, cred)
 	}
 	if env.Code != 0 {
 		err = fmt.Errorf("code=%d msg=%s", env.Code, env.Msg)
-		if env.Code == refreshTokenInvalidCode {
+		if env.Code == refreshTokenInvalidCode && isTerminalRefreshVerdict(env.Msg) {
 			err = &RefreshRejectedError{HTTPStatus: http.StatusUnauthorized, Message: err.Error()}
 		}
 		return RefreshResult{}, sanitizeError(err, cred)
@@ -77,21 +91,27 @@ func refreshHeaders(origin string, cred Credential) http.Header {
 	if cred.EnterpriseID != "" {
 		h.Set("X-Enterprise-Id", cred.EnterpriseID)
 	}
+	domain := strings.TrimSpace(cred.Domain)
+	if domain == "" {
+		domain = rpcDomain(origin)
+	}
+	h.Set("X-Domain", domain)
 	h.Set("X-Auth-Refresh-Source", "plugin")
-	h.Set("X-Product", "WorkBuddy")
+	h.Set("X-Product", "SaaS")
 	if cred.DeviceToken != "" {
 		h.Set("X-Device-Token", cred.DeviceToken)
 	}
 	return h
 }
 
-// refreshFailure 仅把上游 HTTP 401 升级为类型化拒绝，其余失败原样返回（可重试）。
-func refreshFailure(err error) error {
-	var upstream *upstreamHTTPError
-	if errors.As(err, &upstream) && upstream.status == http.StatusUnauthorized {
-		return &RefreshRejectedError{HTTPStatus: http.StatusUnauthorized, Message: err.Error()}
+func isTerminalRefreshVerdict(message string) bool {
+	message = strings.ToLower(strings.TrimSpace(message))
+	for _, verdict := range []string{"invalid_grant", "refresh token revoked", "refresh token has been revoked", "refresh_token_revoked", "refresh token invalidated", "refresh_token_invalidated"} {
+		if strings.Contains(message, verdict) {
+			return true
+		}
 	}
-	return err
+	return false
 }
 
 // sanitizeError 从错误文本中移除 token 类敏感值，防止泄露到日志/envelope。
