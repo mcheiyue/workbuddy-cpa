@@ -1,8 +1,12 @@
 package wbauth
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +14,155 @@ import (
 	"testing"
 	"time"
 )
+
+func TestLoginAuditIsDisabledByDefault(t *testing.T) {
+	oldOutput := log.Writer()
+	defer log.SetOutput(oldOutput)
+	var output bytes.Buffer
+	log.SetOutput(&output)
+	t.Setenv("WORKBUDDY_LOGIN_AUDIT", "")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 0, Data: mustJSON(map[string]string{"state": "abc", "authUrl": "https://example.com/auth"})})
+	}))
+	defer srv.Close()
+
+	if _, err := Start(context.Background(), srv.Client(), srv.URL, OriginCN); err != nil {
+		t.Fatal(err)
+	}
+	if output.Len() != 0 {
+		t.Fatalf("audit must be disabled by default, got %q", output.String())
+	}
+}
+
+func TestLoginAuditRecordsLowSensitivityRequestOutcome(t *testing.T) {
+	oldOutput := log.Writer()
+	defer log.SetOutput(oldOutput)
+	var output bytes.Buffer
+	log.SetOutput(&output)
+	t.Setenv("WORKBUDDY_LOGIN_AUDIT", "1")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 0, Data: mustJSON(map[string]string{"state": "abc", "authUrl": "https://example.com/auth"})})
+	}))
+	defer srv.Close()
+
+	if _, err := Start(context.Background(), srv.Client(), srv.URL, OriginCN); err != nil {
+		t.Fatal(err)
+	}
+	line := output.String()
+	for _, want := range []string{"endpoint=/v2/plugin/auth/state", "status=200", "token_present=false", "X-Product_present=true", "User-Agent_present=true"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("audit missing %q in %q", want, line)
+		}
+	}
+	for _, forbidden := range []string{"configured-device-token", "Authorization:", "Cookie:", "authUrl"} {
+		if strings.Contains(line, forbidden) {
+			t.Errorf("audit leaked %q in %q", forbidden, line)
+		}
+	}
+}
+
+func TestLoginAuditRedactsDeviceTokenToLengthAndSHA256Prefix(t *testing.T) {
+	oldOutput := log.Writer()
+	defer log.SetOutput(oldOutput)
+	var output bytes.Buffer
+	log.SetOutput(&output)
+	t.Setenv("WORKBUDDY_LOGIN_AUDIT", "1")
+	deviceToken := "device-token-secret"
+	sum := sha256.Sum256([]byte(deviceToken))
+	wantPrefix := hex.EncodeToString(sum[:])[:12]
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 0, Data: mustJSON(map[string]string{"state": "abc", "authUrl": "https://example.com/auth"})})
+	}))
+	defer srv.Close()
+
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", deviceToken)
+	if _, err := Start(context.Background(), srv.Client(), srv.URL, OriginCN); err != nil {
+		t.Fatal(err)
+	}
+	line := output.String()
+	for _, want := range []string{"token_present=true", "token_len=19", "token_sha256_prefix=" + wantPrefix} {
+		if !strings.Contains(line, want) {
+			t.Errorf("audit missing %q in %q", want, line)
+		}
+	}
+	if strings.Contains(line, deviceToken) {
+		t.Fatal("audit leaked device token")
+	}
+}
+
+func TestLoginAuditRecordsPollEndpointsAndHeaderPresence(t *testing.T) {
+	oldOutput := log.Writer()
+	defer log.SetOutput(oldOutput)
+	var output bytes.Buffer
+	log.SetOutput(&output)
+	t.Setenv("WORKBUDDY_LOGIN_AUDIT", "1")
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", "poll-device-token-secret")
+
+	const accessToken = "poll-access-token-secret"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/v2/plugin/auth/token"):
+			_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 0, Data: mustJSON(map[string]any{
+				"accessToken":  accessToken,
+				"refreshToken": "poll-refresh-token-secret",
+			})})
+		case strings.Contains(r.URL.Path, "/v2/plugin/login/account"):
+			_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 0, Data: mustJSON(map[string]string{"uid": "poll-user"})})
+		default:
+			t.Fatalf("unexpected endpoint: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	if _, err := Poll(context.Background(), srv.Client(), srv.URL, OriginCN, RealmCN, "poll-state"); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(output.String(), "\n")
+	var tokenLine, accountLine string
+	for _, line := range lines {
+		switch {
+		case strings.Contains(line, "endpoint=/v2/plugin/auth/token"):
+			tokenLine = line
+		case strings.Contains(line, "endpoint=/v2/plugin/login/account"):
+			accountLine = line
+		}
+	}
+	if tokenLine == "" || accountLine == "" {
+		t.Fatalf("missing Poll audit lines: %q", output.String())
+	}
+	for endpoint, line := range map[string]string{"token": tokenLine, "account": accountLine} {
+		for _, want := range []string{
+			"status=200",
+			"token_present=true",
+			"Authorization_present=",
+			"X-Domain_present=",
+			"X-Client-Version_present=",
+			"X-Client-Platform_present=",
+			"X-Client-Product_present=",
+			"X-Machine-ID_present=false",
+			"X-Session-ID_present=false",
+		} {
+			if !strings.Contains(line, want) {
+				t.Errorf("%s audit missing %q in %q", endpoint, want, line)
+			}
+		}
+	}
+	if !strings.Contains(tokenLine, "Authorization_present=false") || !strings.Contains(accountLine, "Authorization_present=true") {
+		t.Fatalf("unexpected Authorization presence: token=%q account=%q", tokenLine, accountLine)
+	}
+	for _, forbidden := range []string{accessToken, "poll-device-token-secret", "Bearer " + accessToken} {
+		if strings.Contains(output.String(), forbidden) {
+			t.Fatalf("audit leaked %q in %q", forbidden, output.String())
+		}
+	}
+}
 
 func TestStartSuccess(t *testing.T) {
 	// Given: mock state endpoint returns state + authUrl.

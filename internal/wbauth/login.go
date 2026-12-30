@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	cryptorand "crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -53,9 +55,11 @@ func doJSONRaw(ctx context.Context, client *http.Client, method, url string, hea
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		loginAudit(url, 0, req.Header)
 		return apiEnvelope{}, err
 	}
 	defer resp.Body.Close()
+	loginAudit(url, resp.StatusCode, req.Header)
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return apiEnvelope{}, fmt.Errorf("read body: %w", err)
@@ -68,6 +72,24 @@ func doJSONRaw(ctx context.Context, client *http.Client, method, url string, hea
 		return apiEnvelope{}, fmt.Errorf("parse failed: %w", err)
 	}
 	return env, nil
+}
+
+func loginAudit(rawURL string, status int, headers http.Header) {
+	if strings.TrimSpace(os.Getenv("WORKBUDDY_LOGIN_AUDIT")) == "" {
+		return
+	}
+	u, err := url.Parse(rawURL)
+	endpoint := rawURL
+	if err == nil {
+		endpoint = u.Path
+	}
+	deviceToken := headers.Get("X-Device-Token")
+	shaPrefix := ""
+	if deviceToken != "" {
+		sum := sha256.Sum256([]byte(deviceToken))
+		shaPrefix = hex.EncodeToString(sum[:])[:12]
+	}
+	log.Printf("[wbauth-audit] endpoint=%s status=%d token_present=%t token_len=%d token_sha256_prefix=%s User-Agent_present=%t X-Product_present=%t Origin_present=%t Referer_present=%t X-Requested-With_present=%t Authorization_present=%t X-Domain_present=%t X-Client-Version_present=%t X-Client-Platform_present=%t X-Client-Product_present=%t X-Machine-ID_present=%t X-Session-ID_present=%t", endpoint, status, deviceToken != "", len(deviceToken), shaPrefix, headers.Get("User-Agent") != "", headers.Get("X-Product") != "", headers.Get("Origin") != "", headers.Get("Referer") != "", headers.Get("X-Requested-With") != "", headers.Get("Authorization") != "", headers.Get("X-Domain") != "", headers.Get("X-Client-Version") != "", headers.Get("X-Client-Platform") != "", headers.Get("X-Client-Product") != "", headers.Get("X-Machine-ID") != "", headers.Get("X-Session-ID") != "")
 }
 
 // StartResult 是 Device OAuth start 的返回值。
