@@ -333,8 +333,10 @@ function windowsSdkEntry(sdkDir) {
 }
 
 function windowsSdkWrapperEntry(sdkDir) {
-  windowsSdkEntry(sdkDir);
-  return path.win32.join(sdkDir, 'index.cjs');
+  if (typeof sdkDir !== 'string') throw new TokenError('sdk_unavailable');
+  if (/^[A-Za-z]:[\\/]/.test(sdkDir)) return path.win32.join(sdkDir, 'index.cjs');
+  if (path.posix.isAbsolute(sdkDir)) return path.posix.join(sdkDir, 'index.cjs');
+  throw new TokenError('sdk_unavailable');
 }
 
 function createLoadedProductionSdk(sdk, options) {
