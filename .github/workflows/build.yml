@@ -49,6 +49,16 @@ jobs:
       CGO_CFLAGS: ${{ matrix.cflags }}
     steps:
       - uses: actions/checkout@v4
+      - name: Verify registration version matches tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          expected="${RELEASE_TAG#v}"
+          actual="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' registration.go)"
+          if [ "$actual" != "$expected" ]; then
+            echo "registration version $actual does not match tag $RELEASE_TAG"
+            exit 1
+          fi
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -75,11 +85,14 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           pattern: workbuddy-linux-*
           merge-multiple: false
+      - run: mkdir -p dist/host/turing-token
+      - run: cp tools/turing-token/worker.js tools/turing-token/bridge.py dist/host/turing-token/
       - run: tar -czf workbuddy-${GITHUB_REF_NAME}.tar.gz -C dist .
       - run: sha256sum workbuddy-${GITHUB_REF_NAME}.tar.gz > workbuddy-${GITHUB_REF_NAME}.tar.gz.sha256
       - uses: softprops/action-gh-release@v2
