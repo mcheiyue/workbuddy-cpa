@@ -126,6 +126,7 @@ func TestStopOpsTicker_NeverStarted(t *testing.T) {
 }
 
 func TestOpsTickerRestartWaitsForOldWorkers(t *testing.T) {
+	t.Setenv(backgroundOpsEnabledEnv, "true")
 	ticker := &opsTicker{now: time.Now, listAccountsFn: func() []accountInfo { return nil }}
 	ticker.start()
 	oldStop := ticker.stopCh

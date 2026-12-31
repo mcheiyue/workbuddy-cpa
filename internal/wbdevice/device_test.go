@@ -57,22 +57,47 @@ func TestResolveUnixWorker(t *testing.T) {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
+		if got := r.Header.Get("X-WorkBuddy-Account-UID"); got != "uid-1" {
+			t.Errorf("X-WorkBuddy-Account-UID=%q, want uid-1", got)
+		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"token": "v3:from-worker"})
 	})}
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(func() { _ = server.Close() })
 	t.Setenv("CODEBUDDY_TURING_TOKEN_SOCKET", path)
 	t.Setenv("CODEBUDDY_TURING_TOKEN_REQUIRED", "1")
-	got, err := Resolve(context.Background(), "cn", "", "static-token")
+	got, err := Resolve(context.Background(), "cn", "", "uid-1", "static-token")
 	if err != nil || got.Value != "v3:from-worker" || !got.Dynamic {
 		t.Fatalf("got=%+v err=%v", got, err)
+	}
+}
+
+func TestResolveDynamicTokenWithoutUIDFails(t *testing.T) {
+	t.Setenv("CODEBUDDY_TURING_TOKEN_SOCKET", t.TempDir()+"/missing.sock")
+	t.Setenv("CODEBUDDY_TURING_TOKEN_REQUIRED", "")
+	got, err := Resolve(context.Background(), "cn", "", "", "static-token")
+	if err == nil || ErrorCode(err) != "uid_required" {
+		t.Fatalf("got=%+v err=%v code=%q, want uid_required", got, err, ErrorCode(err))
+	}
+	if got.Value != "" || got.Dynamic {
+		t.Fatalf("missing UID must not fall back to shared token: %+v", got)
+	}
+}
+
+func TestResolveRejectsUnsafeUID(t *testing.T) {
+	t.Setenv("CODEBUDDY_TURING_TOKEN_SOCKET", t.TempDir()+"/missing.sock")
+	for _, uid := range []string{"uid bad", "UID-1", "uid:1"} {
+		got, err := Resolve(context.Background(), "cn", "", uid, "static-token")
+		if err == nil || ErrorCode(err) != "invalid_uid" {
+			t.Fatalf("uid=%q got=%+v err=%v code=%q, want invalid_uid", uid, got, err, ErrorCode(err))
+		}
 	}
 }
 
 func TestResolveWorkerErrorDoesNotExposeRawDetails(t *testing.T) {
 	t.Setenv("CODEBUDDY_TURING_TOKEN_SOCKET", t.TempDir()+"/missing.sock")
 	t.Setenv("CODEBUDDY_TURING_TOKEN_REQUIRED", "1")
-	_, err := Resolve(context.Background(), "cn", "", "static-token")
+	_, err := Resolve(context.Background(), "cn", "", "uid-1", "static-token")
 	if err == nil || ErrorCode(err) != "worker_unavailable" {
 		t.Fatalf("err=%v code=%q", err, ErrorCode(err))
 	}

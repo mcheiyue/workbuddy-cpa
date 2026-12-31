@@ -106,7 +106,11 @@ done
 printf '%s  %s\n' "${SDK_SHA256,,}" "$SDK_ARCHIVE" | sha256sum -c - >/dev/null
 
 node_name=$(basename "$NODE_ARCHIVE")
-grep -F "  $node_name" "$NODE_SHASUMS" | sha256sum -c - >/dev/null || {
+node_sha=$(awk -v f="$node_name" '$2 == f { print $1; exit }' "$NODE_SHASUMS")
+[[ "$node_sha" =~ ^[0-9A-Fa-f]{64}$ ]] || {
+  echo 'setup-turing-token: Node archive SHA is missing from official SHASUMS' >&2; exit 1;
+}
+printf '%s  %s\n' "$node_sha" "$NODE_ARCHIVE" | sha256sum -c - >/dev/null || {
   echo 'setup-turing-token: Node archive failed official SHASUMS verification' >&2; exit 1;
 }
 

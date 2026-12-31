@@ -70,6 +70,7 @@ func TestHandleMethodEmptyMethod(t *testing.T) {
 }
 
 func TestHandleMethodRegisterReturnsSchema6(t *testing.T) {
+	t.Setenv(backgroundOpsEnabledEnv, "true")
 	// Given: the plugin.register method (lifecycle starts the ops ticker).
 	orig := ops
 	ops = &opsTicker{now: time.Now}

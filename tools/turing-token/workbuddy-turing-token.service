@@ -15,10 +15,12 @@ Environment=TURING_TCP_HOST=127.0.0.1
 Environment=TURING_TCP_PORT=18631
 Environment=TURING_VARIANT_MARKER=cn
 Environment=TURING_ACCOUNT_CLASS=consumer
+Environment=WINEDEBUG=-all
 RuntimeDirectory=workbuddy-turing
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 WorkingDirectory=/opt/workbuddy-turing
-ExecStart=/usr/bin/wine64 Z:/opt/workbuddy-turing/node/node.exe Z:/opt/workbuddy-turing/worker.js
+ExecStart=/usr/lib/wine/wine64 Z:/opt/workbuddy-turing/node/node.exe Z:/opt/workbuddy-turing/worker.js
 Restart=on-failure
 RestartSec=2s
 StandardOutput=null
@@ -37,7 +39,7 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 ReadOnlyPaths=/opt/workbuddy-turing
 ReadWritePaths=/run/workbuddy-turing /var/lib/workbuddy-turing
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

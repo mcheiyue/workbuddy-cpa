@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,13 @@ type opsTicker struct {
 	listAccountsFn func() []accountInfo
 }
 
+const backgroundOpsEnabledEnv = "CODEBUDDY_BACKGROUND_OPS_ENABLED"
+
+// backgroundOpsEnabled opts into background operations only for an explicit true value.
+func backgroundOpsEnabled(value string) bool {
+	return strings.EqualFold(strings.TrimSpace(value), "true")
+}
+
 // EnsureOpsStarted starts per-account tickers for all known accounts.
 func EnsureOpsStarted() { ops.start() }
 
@@ -45,6 +53,9 @@ var ops = &opsTicker{
 }
 
 func (t *opsTicker) start() {
+	if !backgroundOpsEnabled(os.Getenv(backgroundOpsEnabledEnv)) {
+		return
+	}
 	t.lifecycle.Lock()
 	defer t.lifecycle.Unlock()
 	t.mu.Lock()

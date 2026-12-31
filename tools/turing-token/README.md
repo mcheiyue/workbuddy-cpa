@@ -4,20 +4,20 @@
 
 ## SDK 契约
 
-生产 unit 使用 `TURING_SDK_DIR` 指向官方 SDK 目录。worker 会把它转换为
-Windows Node 可加载的 `build/Release/turing_sdk.node`，调用
-`configure(109144, "WorkBuddy", "5.13.2", false)`，再调用
+生产 unit 使用 `TURING_SDK_DIR` 指向官方 SDK 目录。worker 优先加载目录下的 `index.cjs`，兼容直接导出、`default` 导出和 `getToken`/官方 `{ configure, fetchDeviceToken }` 形态；wrapper 不可加载或不兼容时才回退到 `build/Release/turing_sdk.node`。如果 SDK 导出 `isSupported()` 且返回 `false`，worker 拒绝使用。官方形态仍调用 `configure(109144, "WorkBuddy", "5.13.2", false)`，再调用
 `fetchDeviceToken({ usingCachedMessage: true, includesOutdatedMessage: true,
-includesDeviceInfo: true, timeoutMs })`。测试可以向 `createTokenService` 注入
-函数或 `{ configure, fetchDeviceToken }`，生产路径不依赖该测试 seam。
+includesDeviceInfo: true, uid, requestContext, timeoutMs })`。测试可以向 `createTokenService` 注入函数或 `{ configure, fetchDeviceToken }`，生产路径不依赖该测试 seam。
 
-worker 只接受 `v3:` 开头且不含空白的 token。SDK 异常不会回传原文，接口只返回 `reason`：`sdk_unavailable`、`sdk_failed`、`timeout`、`invalid_token`、`handoff_failed` 或 `invalid_request`。SDK 会收到临时 `handoffPath`、固定的 `variant`、固定的 `accountClass` 和 CPA 传入的 `requestClass`。默认只允许 CN (`variant=cn`) 与 consumer 账号；国际版和 enterprise 账号必须运行独立 unit、独立 `WINEPREFIX`、独立 socket，不能通过请求头切换。
+worker 只接受 `v3:` 开头且不含空白的 token。每个请求必须携带安全 UID：服务调用使用 `uid`，HTTP 使用 `x-workbuddy-account-uid`；UID、`variant`、`accountClass` 和 `requestClass` 均限制为小写字母、数字、`.`、`_`、`-`，最长 64 字符。cache/inFlight key 为 `variant:accountClass:uid:requestClass`。可设置 `TURING_ACCOUNT_UID` 将 worker 固定到一个 UID，其他 UID 只返回 `invalid_request`。这是 UID 作用域和单账号护栏，不等同于单一 SDK 或 `WINEPREFIX` 的真正物理隔离。
+
+SDK 异常不会回传原文，接口只返回 `reason`：`sdk_unavailable`、`sdk_failed`、`timeout`、`invalid_token`、`handoff_failed` 或 `invalid_request`。SDK 会收到临时 `handoffPath`、`uid`、`requestContext` 和固定的 `variant`、`accountClass`。默认只允许 CN (`variant=cn`) 与 consumer 账号，国际版和 enterprise 账号应使用独立配置和入口。
 
 ## 运行约束
 
-- 成功 token 只保存在进程内 60 秒，并发请求合并为一次 SDK 调用。
+- 成功 token 只保存在进程内 60 秒，并发请求合并为一次同 UID SDK 调用。
 - SDK 调用默认 10 秒超时；可由 `createTokenService` 的测试参数覆盖，生产环境保持默认值。
-- 每次 SDK 调用会收到 0700 唯一临时目录下的 0600 handoff 文件路径；SDK 返回的 token 只短暂写入该文件，读取后立即删除；不写 stdout、日志或持久文件。
+- 每次 SDK 调用会收到 0700 唯一临时目录下的 0600 handoff 文件路径；SDK 返回的 token 只短暂写入该文件，读取后立即删除；默认不写 token 到 stdout、日志或持久文件。
+- 设置 `TURING_TOKEN_AUDIT=true` 后，审计只记录 `uid`、`token_len` 和 token SHA-256 的前 12 位，不记录 token 原文。
 - `setup-turing-token.sh` 只校验本地已准备的输入；从 SDK 压缩包抽取 `build/Release/turing_sdk.node` 和 `domestic.variant`，从官方 Windows Node 压缩包只抽取 `node.exe`，复制本地 `worker.js`/`bridge.py`，并生成 0600 的 `/opt/workbuddy-turing/worker.env`。它不下载、不运行安装器，也不执行 Node/Wine。
 - setup 要求 x86_64、HTTPS 且每个源 URL 有显式精确或子域白名单、SDK SHA-256、Node 官方 SHASUMS、国内 variant marker，并准备 `WINEPREFIX=/var/lib/workbuddy-turing`（0700）。生成的 `TURING_SDK_DIR=Z:/...`、`TURING_HANDOFF_DIR=Z:/...`、loopback TCP 端口和 64 字节 bridge shared secret 写入 0600 runner 配置。
 - `workbuddy-turing-token.service` 运行 Wine worker，`workbuddy-turing-token-bridge.service` 运行 Linux bridge；bridge 是 Unix socket 唯一创建者，向 worker 注入 shared-secret。CPA 只需 bind-mount `/run/workbuddy-turing` 父目录，不能只挂单个 socket inode。

@@ -87,7 +87,7 @@ func BuildChatHeadersWithContext(ctx context.Context, req *http.Request, cred Cr
 	h.Set("X-IDE-Type", "WorkBuddy")
 	h.Set("X-IDE-Version", clientVersion)
 	h.Set("X-Product", "WorkBuddy")
-	deviceToken, err := wbdevice.Resolve(ctx, cred.Realm, cred.EnterpriseID, cred.DeviceToken)
+	deviceToken, err := wbdevice.Resolve(ctx, cred.Realm, cred.EnterpriseID, cred.UID, cred.DeviceToken)
 	if err != nil {
 		return err
 	}
@@ -105,7 +105,6 @@ func BuildChatHeadersWithContext(ctx context.Context, req *http.Request, cred Cr
 	h.Set("X-Conversation-Request-ID", messageID)
 	h.Set("X-Conversation-Message-ID", messageID)
 	h.Set("X-Request-ID", messageID)
-	h.Set("X-Root-Request-ID", messageID)
 	h.Set("X-Trace-ID", traceID)
 	// B3 链路头。
 	b3Trace := messageID

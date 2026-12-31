@@ -38,9 +38,19 @@ var (
 )
 
 // Resolve returns the configured static token unless the optional host worker
-// is enabled for a domestic personal account. A configured worker is queried
-// per request; its own 60-second cache keeps this local RPC cheap.
-func Resolve(ctx context.Context, realm, enterpriseID, fallback string) (Token, error) {
+// is enabled for a domestic personal account. The first form keeps existing
+// callers source-compatible: Resolve(ctx, realm, enterpriseID, fallback). The
+// UID-scoped form is Resolve(ctx, realm, enterpriseID, uid, fallback).
+func Resolve(ctx context.Context, realm, enterpriseID string, args ...string) (Token, error) {
+	var uid, fallback string
+	switch len(args) {
+	case 1:
+		fallback = args[0]
+	case 2:
+		uid, fallback = args[0], args[1]
+	default:
+		return Token{}, &safeError{code: "invalid_arguments"}
+	}
 	fallback = clean(fallback)
 	if realm != "cn" || strings.TrimSpace(enterpriseID) != "" {
 		return Token{Value: fallback}, nil
@@ -49,10 +59,17 @@ func Resolve(ctx context.Context, realm, enterpriseID, fallback string) (Token, 
 	if socketPath == "" {
 		return Token{Value: fallback}, nil
 	}
+	uid = strings.TrimSpace(uid)
+	if uid == "" {
+		return Token{}, &safeError{code: "uid_required"}
+	}
+	if !safeUID(uid) {
+		return Token{}, &safeError{code: "invalid_uid"}
+	}
 
 	callCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	token, err := fetch(callCtx, socketPath)
+	token, err := fetch(callCtx, socketPath, uid)
 	if err == nil {
 		return Token{Value: token, Dynamic: true}, nil
 	}
@@ -80,7 +97,7 @@ func Apply(headers http.Header, token Token) {
 	}
 }
 
-func fetch(ctx context.Context, socketPath string) (string, error) {
+func fetch(ctx context.Context, socketPath, uid string) (string, error) {
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
 	if err != nil {
 		return "", &safeError{code: "worker_unavailable"}
@@ -94,6 +111,7 @@ func fetch(ctx context.Context, socketPath string) (string, error) {
 	if err != nil {
 		return "", &safeError{code: "request_invalid"}
 	}
+	req.Header.Set("X-WorkBuddy-Account-UID", uid)
 	if err := req.Write(conn); err != nil {
 		return "", &safeError{code: "worker_unavailable"}
 	}
@@ -133,6 +151,19 @@ func clean(raw string) string {
 		}
 	}
 	return token
+}
+
+func safeUID(uid string) bool {
+	if uid == "" || len(uid) > 64 {
+		return false
+	}
+	for i := 0; i < len(uid); i++ {
+		c := uid[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func envBool(name string) bool {

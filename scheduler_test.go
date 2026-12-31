@@ -167,6 +167,7 @@ func TestSchedulerPick_CapsQuotaWeightRatioAtThreeToOne(t *testing.T) {
 }
 
 func TestSchedulerPickSignalsAsyncRefreshWhenSnapshotMissing(t *testing.T) {
+	t.Setenv(backgroundOpsEnabledEnv, "true")
 	synctest.Test(t, func(t *testing.T) {
 		previousOps, previousState, previousLedger := ops, globalSchedulerState, globalLedger
 		defer func() { ops, globalSchedulerState, globalLedger = previousOps, previousState, previousLedger }()

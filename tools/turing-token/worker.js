@@ -33,9 +33,33 @@ function normalizeToken(value) {
   return token;
 }
 
+async function ensureSdkSupported(sdk) {
+  if (!sdk || typeof sdk.isSupported !== 'function') return;
+  let supported;
+  try {
+    supported = await Promise.resolve(sdk.isSupported());
+  } catch {
+    throw new TokenError('sdk_unavailable');
+  }
+  if (supported === false) throw new TokenError('sdk_unavailable');
+}
+
+function supportedGetToken(sdk, getToken) {
+  let supportChecked = false;
+  return async (request = {}) => {
+    if (!supportChecked) {
+      await ensureSdkSupported(sdk);
+      supportChecked = true;
+    }
+    return getToken(request);
+  };
+}
+
 function sdkFunction(sdk) {
-  if (typeof sdk === 'function') return sdk;
-  if (sdk && typeof sdk.getToken === 'function') return sdk.getToken.bind(sdk);
+  if (typeof sdk === 'function') return supportedGetToken(sdk, sdk);
+  if (sdk && typeof sdk.getToken === 'function') {
+    return supportedGetToken(sdk, sdk.getToken.bind(sdk));
+  }
   if (sdk && typeof sdk.configure === 'function' && typeof sdk.fetchDeviceToken === 'function') {
     return createProductionSdk(sdk).getToken;
   }
@@ -51,8 +75,13 @@ function createProductionSdk(sdk, options = {}) {
     throw new TokenError('sdk_unavailable');
   }
   let configured = false;
+  let supportChecked = false;
   return {
-    async getToken({ timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS } = {}) {
+    async getToken({ timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, uid, requestContext } = {}) {
+      if (!supportChecked) {
+        await ensureSdkSupported(sdk);
+        supportChecked = true;
+      }
       if (!configured) {
         await Promise.resolve(sdk.configure(109144, 'WorkBuddy', version, false));
         configured = true;
@@ -61,6 +90,8 @@ function createProductionSdk(sdk, options = {}) {
         usingCachedMessage: true,
         includesOutdatedMessage: true,
         includesDeviceInfo: true,
+        uid,
+        requestContext,
         timeoutMs,
       });
     },
@@ -146,20 +177,39 @@ function createTokenService(options = {}) {
   const sdk = options.sdk;
   const variant = options.variant ?? process.env.TURING_VARIANT_MARKER ?? 'cn';
   const accountClass = options.accountClass ?? process.env.TURING_ACCOUNT_CLASS ?? 'consumer';
+  const configuredAccountUid = options.accountUid ?? process.env.TURING_ACCOUNT_UID;
+  const accountUid = configuredAccountUid ? safeContextValue(configuredAccountUid) : undefined;
+  const auditEnabled = options.audit ?? process.env.TURING_TOKEN_AUDIT === 'true';
+  const auditLogger = options.auditLogger ?? ((record) => console.info(JSON.stringify(record)));
   const requestClasses = options.requestClasses ?? (process.env.TURING_REQUEST_CLASSES || '')
     .split(',').map((item) => item.trim()).filter(Boolean);
   const cache = new Map();
   const inFlight = new Map();
 
+  function auditToken(uid, token) {
+    if (!auditEnabled) return;
+    try {
+      auditLogger({
+        uid,
+        token_len: token.length,
+        token_sha256: crypto.createHash('sha256').update(token).digest('hex').slice(0, 12),
+      });
+    } catch {
+      // Audit must not expose token material or change token availability.
+    }
+  }
+
   function context(input = {}) {
+    const uid = safeContextValue(input.uid);
     const requestClass = safeContextValue(input.requestClass, 'default');
     const requestedVariant = safeContextValue(input.variant, variant);
     const requestedAccountClass = safeContextValue(input.accountClass, accountClass);
-    if (requestedVariant !== variant || requestedAccountClass !== accountClass ||
+    if (!uid || (accountUid && uid !== accountUid) || requestedVariant !== variant ||
+        requestedAccountClass !== accountClass ||
         (requestClasses.length > 0 && !requestClasses.includes(requestClass))) {
       throw new TokenError('invalid_request', 400);
     }
-    return { requestClass, variant: requestedVariant, accountClass: requestedAccountClass };
+    return { uid, requestClass, variant: requestedVariant, accountClass: requestedAccountClass };
   }
 
   async function mint(requestContext) {
@@ -170,6 +220,8 @@ function createTokenService(options = {}) {
         () => withHandoff(handoffRoot, (handoffPath) => getToken({
           signal: controller.signal,
           handoffPath,
+          uid: requestContext.uid,
+          requestContext,
           ...requestContext,
           timeoutMs: requestTimeoutMs,
         }), controller.signal),
@@ -184,7 +236,7 @@ function createTokenService(options = {}) {
 
   async function getToken(input = {}) {
     const requestContext = context(input);
-    const key = `${requestContext.variant}:${requestContext.accountClass}:${requestContext.requestClass}`;
+    const key = `${requestContext.variant}:${requestContext.accountClass}:${requestContext.uid}:${requestContext.requestClass}`;
     const timestamp = now();
     const cached = cache.get(key);
     if (cached && timestamp - cached.createdAt < cacheTtlMs) return cached.token;
@@ -192,6 +244,7 @@ function createTokenService(options = {}) {
       inFlight.set(key, mint(requestContext)
         .then((token) => {
           cache.set(key, { token, createdAt: now() });
+          auditToken(requestContext.uid, token);
           return token;
         })
         .finally(() => {
@@ -248,6 +301,7 @@ async function handleRequest(request, response, service) {
       return value;
     };
     const token = await service.getToken({
+      uid: header('x-workbuddy-account-uid'),
       requestClass: header('x-workbuddy-request-class'),
       variant: header('x-workbuddy-variant'),
       accountClass: header('x-workbuddy-account-class'),
@@ -276,10 +330,29 @@ function windowsSdkEntry(sdkDir) {
   return path.win32.join(sdkDir, 'build', 'Release', 'turing_sdk.node');
 }
 
+function windowsSdkWrapperEntry(sdkDir) {
+  windowsSdkEntry(sdkDir);
+  return path.win32.join(sdkDir, 'index.cjs');
+}
+
+function createLoadedProductionSdk(sdk, options) {
+  if (sdk && typeof sdk.configure === 'function' && typeof sdk.fetchDeviceToken === 'function') {
+    return createProductionSdk(sdk, options);
+  }
+  if (typeof sdk === 'function' || (sdk && typeof sdk.getToken === 'function')) {
+    return { getToken: sdkFunction(sdk) };
+  }
+  throw new TokenError('sdk_unavailable');
+}
+
 function loadProductionSdk(sdkDir = process.env.TURING_SDK_DIR) {
-  return createProductionSdk(loadSdk(windowsSdkEntry(sdkDir)), {
-    version: process.env.TURING_SDK_VERSION,
-  });
+  const options = { version: process.env.TURING_SDK_VERSION };
+  try {
+    return createLoadedProductionSdk(loadSdk(windowsSdkWrapperEntry(sdkDir)), options);
+  } catch (error) {
+    if (!(error instanceof TokenError) || error.reason !== 'sdk_unavailable') throw error;
+  }
+  return createLoadedProductionSdk(loadSdk(windowsSdkEntry(sdkDir)), options);
 }
 
 function startServer({
@@ -290,7 +363,7 @@ function startServer({
   handoffDir = process.env.TURING_HANDOFF_DIR,
   sharedSecret = process.env.TURING_BRIDGE_SECRET || '',
 } = {}) {
-  const tokenSdk = sdk || (sdkEntry ? createProductionSdk(loadSdk(sdkEntry)) : loadProductionSdk());
+  const tokenSdk = sdk || (sdkEntry ? createLoadedProductionSdk(loadSdk(sdkEntry)) : loadProductionSdk());
   const service = { ...createTokenService({ sdk: tokenSdk, handoffDir }), sharedSecret };
   const server = http.createServer((request, response) => {
     handleRequest(request, response, service).catch(() => {

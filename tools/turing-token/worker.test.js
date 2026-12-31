@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs').promises;
 const os = require('node:os');
 const path = require('node:path');
@@ -9,9 +10,12 @@ const {
   createProductionSdk,
   createTokenService,
   handleRequest,
+  loadProductionSdk,
   TokenError,
   windowsSdkEntry,
 } = require('./worker');
+
+const TEST_UID = 'uid-1';
 
 function responseCapture() {
   return {
@@ -45,12 +49,12 @@ test('cache TTL returns the same token and refreshes at 60 seconds', async () =>
     sdk: async () => `v3:test-${++calls}`,
   });
 
-  assert.equal(await service.getToken(), 'v3:test-1');
-  assert.equal(await service.getToken(), 'v3:test-1');
+  assert.equal(await service.getToken({ uid: TEST_UID }), 'v3:test-1');
+  assert.equal(await service.getToken({ uid: TEST_UID }), 'v3:test-1');
   clock = 59_999;
-  assert.equal(await service.getToken(), 'v3:test-1');
+  assert.equal(await service.getToken({ uid: TEST_UID }), 'v3:test-1');
   clock = 60_000;
-  assert.equal(await service.getToken(), 'v3:test-2');
+  assert.equal(await service.getToken({ uid: TEST_UID }), 'v3:test-2');
   assert.equal(calls, 2);
   await fs.rm(root, { recursive: true, force: true });
 });
@@ -69,8 +73,8 @@ test('concurrent token requests use one SDK call', async () => {
     },
   });
 
-  const first = service.getToken();
-  const second = service.getToken();
+  const first = service.getToken({ uid: TEST_UID });
+  const second = service.getToken({ uid: TEST_UID });
   while (!release) await new Promise((resolve) => setImmediate(resolve));
   assert.equal(calls, 1);
   release();
@@ -108,8 +112,8 @@ test('request classes are cached independently and handoff paths are temporary',
       return `v3:${requestClass}`;
     },
   });
-  assert.equal(await service.getToken({ requestClass: 'chat' }), 'v3:chat');
-  assert.equal(await service.getToken({ requestClass: 'vision' }), 'v3:vision');
+  assert.equal(await service.getToken({ uid: TEST_UID, requestClass: 'chat' }), 'v3:chat');
+  assert.equal(await service.getToken({ uid: TEST_UID, requestClass: 'vision' }), 'v3:vision');
   assert.equal(seen.length, 2);
   assert.equal(seen[0].handoffPath.includes(path.basename(root)), true);
   assert.equal((await fs.stat(seen[0].handoffPath).catch(() => undefined)), undefined);
@@ -127,14 +131,18 @@ test('SDK errors expose only a safe reason code', async () => {
       throw new Error(secret);
     },
   });
-  await assert.rejects(service.getToken(), (error) => {
+  await assert.rejects(service.getToken({ uid: TEST_UID }), (error) => {
     assert.ok(error instanceof TokenError);
     assert.equal(error.reason, 'sdk_failed');
     assert.equal(error.message.includes(secret), false);
     return true;
   });
   const response = responseCapture();
-  await handleRequest({ method: 'GET', url: '/v1/token' }, response, service);
+  await handleRequest({
+    method: 'GET',
+    url: '/v1/token',
+    headers: { 'x-workbuddy-account-uid': TEST_UID },
+  }, response, service);
   assert.equal(response.body.includes(secret), false);
   assert.deepEqual(JSON.parse(response.body), { reason: 'sdk_failed' });
   await fs.rm(root, { recursive: true, force: true });
@@ -148,7 +156,11 @@ test('SDK timeout returns a safe timeout reason', async () => {
     sdk: () => new Promise(() => {}),
   });
   const response = responseCapture();
-  await handleRequest({ method: 'GET', url: '/v1/token' }, response, service);
+  await handleRequest({
+    method: 'GET',
+    url: '/v1/token',
+    headers: { 'x-workbuddy-account-uid': TEST_UID },
+  }, response, service);
   assert.equal(response.statusCode, 504);
   assert.deepEqual(JSON.parse(response.body), { reason: 'timeout' });
   await fs.rm(root, { recursive: true, force: true });
@@ -167,7 +179,7 @@ test('official SDK shape is configured and called with device-info options', asy
       },
     }, { version: '5.13.2' }),
   });
-  assert.equal(await service.getToken({ requestClass: 'chat' }), 'v3:official-shape');
+  assert.equal(await service.getToken({ uid: TEST_UID, requestClass: 'chat' }), 'v3:official-shape');
   assert.deepEqual(calls[0], { type: 'configure', args: [109144, 'WorkBuddy', '5.13.2', false] });
   assert.equal(calls[1].type, 'fetch');
   assert.equal(calls[1].options.usingCachedMessage, true);
@@ -175,6 +187,139 @@ test('official SDK shape is configured and called with device-info options', asy
   assert.equal(calls[1].options.includesDeviceInfo, true);
   assert.equal(calls[1].options.timeoutMs, 10_000);
   assert.equal(windowsSdkEntry('Z:/opt/workbuddy-turing/turing-sdk'), 'Z:\\opt\\workbuddy-turing\\turing-sdk\\build\\Release\\turing_sdk.node');
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+test('UID is required and must be a safe context value', async () => {
+  const root = await tempDir();
+  const service = createTokenService({ handoffDir: root, sdk: async () => 'v3:unused' });
+  await assert.rejects(service.getToken(), (error) => {
+    assert.equal(error.reason, 'invalid_request');
+    return true;
+  });
+  await assert.rejects(service.getToken({ uid: 'uid with spaces' }), /invalid_request/);
+  const missing = responseCapture();
+  await handleRequest({ method: 'GET', url: '/v1/token', headers: {} }, missing, service);
+  assert.equal(missing.statusCode, 400);
+  assert.deepEqual(JSON.parse(missing.body), { reason: 'invalid_request' });
+  const invalid = responseCapture();
+  await handleRequest({
+    method: 'GET',
+    url: '/v1/token',
+    headers: { 'x-workbuddy-account-uid': 'uid with spaces' },
+  }, invalid, service);
+  assert.equal(invalid.statusCode, 400);
+  assert.deepEqual(JSON.parse(invalid.body), { reason: 'invalid_request' });
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+test('different UIDs do not share cache or in-flight tokens', async () => {
+  const root = await tempDir();
+  let calls = 0;
+  const service = createTokenService({
+    handoffDir: root,
+    sdk: async ({ uid }) => `v3:${uid}-${++calls}`,
+  });
+  assert.equal(await service.getToken({ uid: 'uid-a' }), 'v3:uid-a-1');
+  assert.equal(await service.getToken({ uid: 'uid-b' }), 'v3:uid-b-2');
+  assert.equal(await service.getToken({ uid: 'uid-a' }), 'v3:uid-a-1');
+  assert.equal(calls, 2);
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+test('TURING_ACCOUNT_UID restricts the worker to one account', async () => {
+  const root = await tempDir();
+  const service = createTokenService({
+    handoffDir: root,
+    accountUid: 'uid-a',
+    sdk: async ({ uid }) => `v3:${uid}`,
+  });
+  assert.equal(await service.getToken({ uid: 'uid-a' }), 'v3:uid-a');
+  await assert.rejects(service.getToken({ uid: 'uid-b' }), (error) => {
+    assert.equal(error.reason, 'invalid_request');
+    assert.equal(error.message.includes('uid-b'), false);
+    return true;
+  });
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+test('production SDK wrapper is preferred and supports default exports', async () => {
+  const root = await tempDir();
+  await fs.writeFile(path.join(root, 'index.cjs'), `module.exports = { default: {
+    configure() {},
+    fetchDeviceToken(options) { return 'v3:wrapper-' + options.uid; },
+  } };`);
+  const sdk = loadProductionSdk(root);
+  const service = createTokenService({ handoffDir: root, sdk });
+  assert.equal(await service.getToken({ uid: TEST_UID }), 'v3:wrapper-uid-1');
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+test('unsupported production SDK is rejected before token use', async () => {
+  const root = await tempDir();
+  let configured = false;
+  const service = createTokenService({
+    handoffDir: root,
+    sdk: createProductionSdk({
+      isSupported() { return false; },
+      configure() { configured = true; },
+      fetchDeviceToken() { return 'v3:should-not-use'; },
+    }),
+  });
+  await assert.rejects(service.getToken({ uid: TEST_UID }), (error) => {
+    assert.equal(error.reason, 'sdk_unavailable');
+    return true;
+  });
+  assert.equal(configured, false);
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+test('production SDK receives UID and request context', async () => {
+  const root = await tempDir();
+  let received;
+  const service = createTokenService({
+    handoffDir: root,
+    sdk: createProductionSdk({
+      configure() {},
+      fetchDeviceToken(options) {
+        received = options;
+        return 'v3:context';
+      },
+    }),
+  });
+  assert.equal(await service.getToken({ uid: TEST_UID, requestClass: 'chat' }), 'v3:context');
+  assert.equal(received.uid, TEST_UID);
+  assert.deepEqual(received.requestContext, {
+    uid: TEST_UID,
+    requestClass: 'chat',
+    variant: 'cn',
+    accountClass: 'consumer',
+  });
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+test('TURING_TOKEN_AUDIT records only safe token metadata', async () => {
+  const root = await tempDir();
+  const previous = process.env.TURING_TOKEN_AUDIT;
+  const records = [];
+  process.env.TURING_TOKEN_AUDIT = 'true';
+  try {
+    const service = createTokenService({
+      handoffDir: root,
+      auditLogger: (record) => records.push(record),
+      sdk: async () => 'v3:audit-token',
+    });
+    await service.getToken({ uid: TEST_UID });
+  } finally {
+    if (previous === undefined) delete process.env.TURING_TOKEN_AUDIT;
+    else process.env.TURING_TOKEN_AUDIT = previous;
+  }
+  assert.deepEqual(records, [{
+    uid: TEST_UID,
+    token_len: 'v3:audit-token'.length,
+    token_sha256: crypto.createHash('sha256').update('v3:audit-token').digest('hex').slice(0, 12),
+  }]);
+  assert.equal(JSON.stringify(records).includes('v3:audit-token'), false);
   await fs.rm(root, { recursive: true, force: true });
 });
 
