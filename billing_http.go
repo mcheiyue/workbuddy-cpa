@@ -59,7 +59,7 @@ func doBillingJSON(client *http.Client, realm string, cred wbauth.Credential, me
 		req.Header.Set("Accept-Language", "zh-CN")
 	}
 	req.Header.Set("User-Agent", billingUserAgent(realm, path))
-	deviceToken, err := wbdevice.Resolve(context.Background(), realm, cred.EnterpriseID, cred.DeviceToken)
+	deviceToken, err := wbdevice.Resolve(context.Background(), realm, cred.EnterpriseID, cred.UID, cred.DeviceToken)
 	if err != nil {
 		return nil, err
 	}

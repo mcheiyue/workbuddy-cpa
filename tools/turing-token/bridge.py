@@ -16,6 +16,17 @@ SHARED_SECRET = os.environ.get("TURING_BRIDGE_SECRET", "")
 UNIX_FAMILY = getattr(socket, "AF_UNIX", None)
 
 
+def build_upstream_headers(shared_secret, incoming_headers):
+    headers = {
+        "X-WorkBuddy-Token-Bridge": shared_secret,
+        "Connection": "close",
+    }
+    account_uid = incoming_headers.get("X-WorkBuddy-Account-UID")
+    if account_uid is not None:
+        headers["X-WorkBuddy-Account-UID"] = account_uid
+    return headers
+
+
 class BridgeHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -32,10 +43,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             connection.request(
                 "GET",
                 "/v1/token",
-                headers={
-                    "X-WorkBuddy-Token-Bridge": SHARED_SECRET,
-                    "Connection": "close",
-                },
+                headers=build_upstream_headers(SHARED_SECRET, self.headers),
             )
             upstream = connection.getresponse()
             body = upstream.read(65536)

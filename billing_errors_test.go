@@ -246,6 +246,7 @@ func TestCheckinHandlerIncludesBusinessCodeWithoutToken(t *testing.T) {
 	defaultManagementService = svc
 	t.Cleanup(func() { defaultManagementService = previous })
 	resetCheckinSecurityBlocks()
+	t.Cleanup(resetCheckinSecurityBlocks)
 	resp := decodeLikeHost(t, pluginapi.ManagementRequest{
 		Method: http.MethodPost,
 		Path:   "/v0/management/workbuddy/checkin",
@@ -310,6 +311,9 @@ func TestBenefitsHandlerSurfacesCheckinStatusError(t *testing.T) {
 }
 
 func TestFinishTaskSanitizesStoredAndLoggedError(t *testing.T) {
+	previousTaskLog := globalTaskLog
+	globalTaskLog = newTaskRing(200)
+	t.Cleanup(func() { globalTaskLog = previousTaskLog })
 	const access = "access-token-secret-123456"
 	jwt := "abcdefghijklmno.pqrstuvwxyz12345.9876543210abcdef"
 	var output bytes.Buffer

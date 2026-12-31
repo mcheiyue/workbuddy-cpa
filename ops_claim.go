@@ -80,7 +80,7 @@ func doGrowthJSON(client *http.Client, realm string, cred wbauth.Credential, met
 		req.Header.Set("Accept-Language", "zh-CN")
 	}
 	req.Header.Set("User-Agent", billingUA)
-	deviceToken, err := wbdevice.Resolve(context.Background(), realm, cred.EnterpriseID, cred.DeviceToken)
+	deviceToken, err := wbdevice.Resolve(context.Background(), realm, cred.EnterpriseID, cred.UID, cred.DeviceToken)
 	if err != nil {
 		return nil, err
 	}

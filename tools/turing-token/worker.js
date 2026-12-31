@@ -11,6 +11,7 @@ const DEFAULT_CACHE_TTL_MS = 60_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_HANDOFF_DIR = '/run/workbuddy-turing/handoff';
 const TOKEN_PATTERN = /^v3:[^\s]{1,4096}$/;
+const LOGIN_SCOPE_PATTERN = /^login-[0-9a-f]{32}$/;
 
 class TokenError extends Error {
   constructor(reason, statusCode = 503) {
@@ -204,8 +205,8 @@ function createTokenService(options = {}) {
     const requestClass = safeContextValue(input.requestClass, 'default');
     const requestedVariant = safeContextValue(input.variant, variant);
     const requestedAccountClass = safeContextValue(input.accountClass, accountClass);
-    if (!uid || (accountUid && uid !== accountUid) || requestedVariant !== variant ||
-        requestedAccountClass !== accountClass ||
+    if (!uid || (accountUid && !LOGIN_SCOPE_PATTERN.test(uid) && uid !== accountUid) ||
+        requestedVariant !== variant || requestedAccountClass !== accountClass ||
         (requestClasses.length > 0 && !requestClasses.includes(requestClass))) {
       throw new TokenError('invalid_request', 400);
     }
@@ -237,13 +238,14 @@ function createTokenService(options = {}) {
   async function getToken(input = {}) {
     const requestContext = context(input);
     const key = `${requestContext.variant}:${requestContext.accountClass}:${requestContext.uid}:${requestContext.requestClass}`;
+    const loginScope = LOGIN_SCOPE_PATTERN.test(requestContext.uid);
     const timestamp = now();
-    const cached = cache.get(key);
+    const cached = loginScope ? undefined : cache.get(key);
     if (cached && timestamp - cached.createdAt < cacheTtlMs) return cached.token;
     if (!inFlight.has(key)) {
       inFlight.set(key, mint(requestContext)
         .then((token) => {
-          cache.set(key, { token, createdAt: now() });
+          if (!loginScope) cache.set(key, { token, createdAt: now() });
           auditToken(requestContext.uid, token);
           return token;
         })

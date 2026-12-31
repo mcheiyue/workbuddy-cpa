@@ -8,7 +8,7 @@
 `fetchDeviceToken({ usingCachedMessage: true, includesOutdatedMessage: true,
 includesDeviceInfo: true, uid, requestContext, timeoutMs })`。测试可以向 `createTokenService` 注入函数或 `{ configure, fetchDeviceToken }`，生产路径不依赖该测试 seam。
 
-worker 只接受 `v3:` 开头且不含空白的 token。每个请求必须携带安全 UID：服务调用使用 `uid`，HTTP 使用 `x-workbuddy-account-uid`；UID、`variant`、`accountClass` 和 `requestClass` 均限制为小写字母、数字、`.`、`_`、`-`，最长 64 字符。cache/inFlight key 为 `variant:accountClass:uid:requestClass`。可设置 `TURING_ACCOUNT_UID` 将 worker 固定到一个 UID，其他 UID 只返回 `invalid_request`。这是 UID 作用域和单账号护栏，不等同于单一 SDK 或 `WINEPREFIX` 的真正物理隔离。
+worker 只接受 `v3:` 开头且不含空白的 token。每个请求必须携带安全 UID：服务调用使用 `uid`，HTTP 使用 `x-workbuddy-account-uid`；UID、`variant`、`accountClass` 和 `requestClass` 均限制为小写字母、数字、`.`、`_`、`-`，最长 64 字符。cache/inFlight key 为 `variant:accountClass:uid:requestClass`。OAuth 登录尝试使用 `login-` 加 32 位小写十六进制 attempt ID 作为临时 scope；这类 scope 只做 inFlight singleflight，不进入完成态 60 秒 cache，每个 attempt 必须独立 mint。可设置 `TURING_ACCOUNT_UID` 将 worker 固定到一个 UID，但合法的 login scope 仍可用于登录流程，其他普通 UID 只返回 `invalid_request`。这是 UID 作用域和单账号护栏，不等同于单一 SDK 或 `WINEPREFIX` 的真正物理隔离。
 
 SDK 异常不会回传原文，接口只返回 `reason`：`sdk_unavailable`、`sdk_failed`、`timeout`、`invalid_token`、`handoff_failed` 或 `invalid_request`。SDK 会收到临时 `handoffPath`、`uid`、`requestContext` 和固定的 `variant`、`accountClass`。默认只允许 CN (`variant=cn`) 与 consumer 账号，国际版和 enterprise 账号应使用独立配置和入口。
 

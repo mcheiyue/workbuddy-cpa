@@ -54,6 +54,9 @@ func TestTaskRingEmptySnapshotJSON(t *testing.T) {
 // --- finishTask 记环（ok/err 双分支） ---
 
 func TestFinishTaskAppendsGlobal(t *testing.T) {
+	previous := globalTaskLog
+	globalTaskLog = newTaskRing(200)
+	t.Cleanup(func() { globalTaskLog = previous })
 	before := len(globalTaskLog.snapshot())
 	ticker := &opsTicker{now: time.Now}
 	ticker.finishTask("keepalive", "authX", nil)
@@ -75,6 +78,9 @@ func TestFinishTaskAppendsGlobal(t *testing.T) {
 // --- runCheckin already 分支记环（ok=true, err="already"） ---
 
 func TestRunCheckinAlreadyLogged(t *testing.T) {
+	previous := globalTaskLog
+	globalTaskLog = newTaskRing(200)
+	t.Cleanup(func() { globalTaskLog = previous })
 	before := len(globalTaskLog.snapshot())
 	ticker := &opsTicker{
 		now:        time.Now,

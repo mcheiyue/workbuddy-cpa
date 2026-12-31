@@ -16,6 +16,8 @@ const {
 } = require('./worker');
 
 const TEST_UID = 'uid-1';
+const LOGIN_SCOPE_A = `login-${'a'.repeat(32)}`;
+const LOGIN_SCOPE_B = `login-${'b'.repeat(32)}`;
 
 function responseCapture() {
   return {
@@ -55,6 +57,47 @@ test('cache TTL returns the same token and refreshes at 60 seconds', async () =>
   assert.equal(await service.getToken({ uid: TEST_UID }), 'v3:test-1');
   clock = 60_000;
   assert.equal(await service.getToken({ uid: TEST_UID }), 'v3:test-2');
+  assert.equal(calls, 2);
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+test('login scopes mint independently without completed-token cache', async () => {
+  const root = await tempDir();
+  let calls = 0;
+  const service = createTokenService({
+    handoffDir: root,
+    sdk: async ({ uid }) => `v3:${uid}-${++calls}`,
+  });
+
+  assert.equal(await service.getToken({ uid: LOGIN_SCOPE_A }), `v3:${LOGIN_SCOPE_A}-1`);
+  assert.equal(await service.getToken({ uid: LOGIN_SCOPE_A }), `v3:${LOGIN_SCOPE_A}-2`);
+  assert.equal(await service.getToken({ uid: LOGIN_SCOPE_B }), `v3:${LOGIN_SCOPE_B}-3`);
+  assert.equal(calls, 3);
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+test('concurrent requests for one login scope use one SDK call', async () => {
+  const root = await tempDir();
+  let calls = 0;
+  let release;
+  const service = createTokenService({
+    handoffDir: root,
+    sdk: () => {
+      calls += 1;
+      if (calls > 1) return 'v3:login-concurrent-2';
+      return new Promise((resolve) => {
+        release = () => resolve('v3:login-concurrent');
+      });
+    },
+  });
+
+  const first = service.getToken({ uid: LOGIN_SCOPE_A });
+  const second = service.getToken({ uid: LOGIN_SCOPE_A });
+  while (!release) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls, 1);
+  release();
+  assert.deepEqual(await Promise.all([first, second]), ['v3:login-concurrent', 'v3:login-concurrent']);
+  assert.equal(await service.getToken({ uid: LOGIN_SCOPE_A }), 'v3:login-concurrent-2');
   assert.equal(calls, 2);
   await fs.rm(root, { recursive: true, force: true });
 });
@@ -227,7 +270,7 @@ test('different UIDs do not share cache or in-flight tokens', async () => {
   await fs.rm(root, { recursive: true, force: true });
 });
 
-test('TURING_ACCOUNT_UID restricts the worker to one account', async () => {
+test('TURING_ACCOUNT_UID restricts normal scopes but allows login scopes', async () => {
   const root = await tempDir();
   const service = createTokenService({
     handoffDir: root,
@@ -235,6 +278,7 @@ test('TURING_ACCOUNT_UID restricts the worker to one account', async () => {
     sdk: async ({ uid }) => `v3:${uid}`,
   });
   assert.equal(await service.getToken({ uid: 'uid-a' }), 'v3:uid-a');
+  assert.equal(await service.getToken({ uid: LOGIN_SCOPE_A }), `v3:${LOGIN_SCOPE_A}`);
   await assert.rejects(service.getToken({ uid: 'uid-b' }), (error) => {
     assert.equal(error.reason, 'invalid_request');
     assert.equal(error.message.includes('uid-b'), false);

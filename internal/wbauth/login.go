@@ -106,7 +106,8 @@ func Start(ctx context.Context, client *http.Client, baseURL, origin string) (St
 	if !strings.Contains(strings.ToLower(origin), "workbuddy.ai") {
 		realm = RealmCN
 	}
-	deviceToken, err := wbdevice.Resolve(ctx, realm, "", configuredLoginDeviceToken(""))
+	attemptID := "login-" + newRequestID()
+	deviceToken, err := wbdevice.Resolve(ctx, realm, "", attemptID, configuredLoginDeviceToken(""))
 	if err != nil {
 		return StartResult{}, err
 	}
@@ -124,6 +125,7 @@ func Start(ctx context.Context, client *http.Client, baseURL, origin string) (St
 	if err := json.Unmarshal(data, &st); err != nil || st.State == "" || st.AuthURL == "" {
 		return StartResult{}, fmt.Errorf("auth state: missing state or authUrl")
 	}
+	rememberLoginAttempt(st.State, attemptID, deviceToken)
 	return StartResult{State: st.State, AuthURL: decorateLoginURL(st.AuthURL, version)}, nil
 }
 
@@ -136,7 +138,20 @@ type PollResult struct {
 const (
 	loginDeviceTokenMaxLen  = 65536
 	loginDeviceTokenFileTTL = 5 * time.Second
+	loginAttemptTTL         = 10 * time.Minute
+	loginAttemptMax         = 256
 )
+
+type loginAttemptEntry struct {
+	attemptID string
+	token     wbdevice.Token
+	at        time.Time
+}
+
+var loginAttempts = struct {
+	sync.Mutex
+	entries map[string]loginAttemptEntry
+}{entries: make(map[string]loginAttemptEntry)}
 
 type loginDeviceTokenFileEntry struct {
 	token string
@@ -147,6 +162,56 @@ var loginDeviceTokenFiles = struct {
 	sync.Mutex
 	entries map[string]loginDeviceTokenFileEntry
 }{entries: make(map[string]loginDeviceTokenFileEntry)}
+
+func loginAttemptKey(state string) string {
+	sum := sha256.Sum256([]byte(state))
+	return "login:" + hex.EncodeToString(sum[:])
+}
+
+func rememberLoginAttempt(state, attemptID string, token wbdevice.Token) {
+	now := time.Now()
+	key := loginAttemptKey(state)
+	loginAttempts.Lock()
+	defer loginAttempts.Unlock()
+	for existingKey, entry := range loginAttempts.entries {
+		if now.Sub(entry.at) >= loginAttemptTTL {
+			delete(loginAttempts.entries, existingKey)
+		}
+	}
+	if _, exists := loginAttempts.entries[key]; !exists && len(loginAttempts.entries) >= loginAttemptMax {
+		oldestKey := ""
+		var oldest time.Time
+		for existingKey, entry := range loginAttempts.entries {
+			if oldestKey == "" || entry.at.Before(oldest) {
+				oldestKey, oldest = existingKey, entry.at
+			}
+		}
+		if oldestKey != "" {
+			delete(loginAttempts.entries, oldestKey)
+		}
+	}
+	loginAttempts.entries[key] = loginAttemptEntry{attemptID: attemptID, token: token, at: now}
+}
+
+func loginAttemptForState(state string) (loginAttemptEntry, bool) {
+	now := time.Now()
+	key := loginAttemptKey(state)
+	loginAttempts.Lock()
+	defer loginAttempts.Unlock()
+	for existingKey, entry := range loginAttempts.entries {
+		if now.Sub(entry.at) >= loginAttemptTTL {
+			delete(loginAttempts.entries, existingKey)
+		}
+	}
+	entry, ok := loginAttempts.entries[key]
+	return entry, ok
+}
+
+func forgetLoginAttempt(state string) {
+	loginAttempts.Lock()
+	delete(loginAttempts.entries, loginAttemptKey(state))
+	loginAttempts.Unlock()
+}
 
 // cleanLoginDeviceToken validates a supplied token without exposing it in errors or logs.
 func cleanLoginDeviceToken(raw string) string {
@@ -240,12 +305,21 @@ func Poll(ctx context.Context, client *http.Client, baseURL, origin, realm, stat
 	pollOriginRealm := ResolveRealm(realm, "")
 	pollOrigin := RealmOrigin(pollOriginRealm)
 
+	attempt, hasAttempt := loginAttemptForState(state)
+	deviceToken := attempt.token
+	if !hasAttempt {
+		if strings.TrimSpace(os.Getenv("CODEBUDDY_TURING_TOKEN_SOCKET")) != "" {
+			return PollResult{}, fmt.Errorf("login attempt expired or unknown state")
+		}
+		resolved, err := wbdevice.Resolve(ctx, pollOriginRealm, "", configuredLoginDeviceToken(""))
+		if err != nil {
+			return PollResult{}, err
+		}
+		deviceToken = resolved
+	}
+
 	// token 端点只把官方 RetryFetchToken 视为 pending；未知业务码保留旧的
 	// pending 兼容行为，已知终态码必须返回错误，避免永久轮询。
-	deviceToken, err := wbdevice.Resolve(ctx, pollOriginRealm, "", configuredLoginDeviceToken(""))
-	if err != nil {
-		return PollResult{}, err
-	}
 	tokHeaders := tokenHeaders(pollOrigin)
 	wbdevice.Apply(tokHeaders, deviceToken)
 	env, err := doJSONRaw(ctx, client, http.MethodGet,
@@ -255,6 +329,9 @@ func Poll(ctx context.Context, client *http.Client, baseURL, origin, realm, stat
 	}
 	if env.Code != 0 {
 		if loginCodeDisposition("token", env.Code) == loginCodeFatal {
+			if hasAttempt {
+				forgetLoginAttempt(state)
+			}
 			return PollResult{}, fmt.Errorf("token endpoint: code=%d msg=%s", env.Code, env.Msg)
 		}
 		return PollResult{Pending: true}, nil
@@ -272,30 +349,53 @@ func Poll(ctx context.Context, client *http.Client, baseURL, origin, realm, stat
 	}
 
 	// account 端点拿 uid/nickname（带 Bearer；与 token 端点使用不同头集）。
+	// 真实登录尝试必须复用 attempt token；无 Start 上下文的旧静态调用保留
+	// upstream token 兼容行为。
 	upstreamDeviceToken := cleanLoginDeviceToken(firstNonEmpty(tok.DeviceToken, tok.DeviceTokenSnake))
-	deviceToken, err = wbdevice.Resolve(ctx, pollOriginRealm, "", resolveLoginDeviceToken(upstreamDeviceToken, ""))
-	if err != nil {
-		return PollResult{}, err
+	accountDeviceToken := deviceToken
+	if !hasAttempt {
+		accountDeviceToken, err = wbdevice.Resolve(ctx, pollOriginRealm, "", resolveLoginDeviceToken(upstreamDeviceToken, ""))
+		if err != nil {
+			return PollResult{}, err
+		}
 	}
 	acctH := accountHeaders(pollOrigin, tok.AccessToken)
-	wbdevice.Apply(acctH, deviceToken)
+	wbdevice.Apply(acctH, accountDeviceToken)
 	var acct struct {
 		UID          string `json:"uid"`
 		EnterpriseID string `json:"enterpriseId"`
 		Nickname     string `json:"nickname"`
 	}
-	if acctRaw, errAcct := doJSON(ctx, client, http.MethodGet,
-		baseURL+"/v2/plugin/login/account?state="+state, acctH, nil); errAcct == nil {
-		_ = json.Unmarshal(acctRaw, &acct)
+	acctEnv, err := doJSONRaw(ctx, client, http.MethodGet,
+		baseURL+"/v2/plugin/login/account?state="+state, acctH, nil)
+	if err != nil {
+		return PollResult{}, fmt.Errorf("account endpoint: %w", err)
+	}
+	if acctEnv.Code != 0 {
+		if loginCodeDisposition("account", acctEnv.Code) == loginCodePending {
+			return PollResult{Pending: true}, nil
+		}
+		if hasAttempt {
+			forgetLoginAttempt(state)
+		}
+		return PollResult{}, fmt.Errorf("account endpoint: code=%d msg=%s", acctEnv.Code, acctEnv.Msg)
+	}
+	if err := json.Unmarshal(acctEnv.Data, &acct); err != nil || strings.TrimSpace(acct.UID) == "" {
+		return PollResult{}, fmt.Errorf("account endpoint: missing uid")
 	}
 
-	deviceToken, err = wbdevice.Resolve(ctx, pollOriginRealm, acct.EnterpriseID,
+	// The attempt token is no longer valid for subsequent account-scoped calls.
+	if hasAttempt {
+		forgetLoginAttempt(state)
+	}
+	deviceToken, err = wbdevice.Resolve(ctx, pollOriginRealm, acct.EnterpriseID, acct.UID,
 		resolveLoginDeviceToken(upstreamDeviceToken, acct.UID))
 	if err != nil {
 		return PollResult{}, err
 	}
 	persistedDeviceToken := resolveLoginDeviceToken(upstreamDeviceToken, acct.UID)
-	if deviceToken.Dynamic && upstreamDeviceToken == "" {
+	if (deviceToken.Dynamic && upstreamDeviceToken == "") ||
+		(hasAttempt && attempt.token.Dynamic && persistedDeviceToken == attempt.token.Value) {
 		persistedDeviceToken = ""
 	}
 	cred := Credential{

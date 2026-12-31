@@ -26,7 +26,7 @@ func Refresh(ctx context.Context, client *http.Client, baseURL, origin string, c
 		return RefreshResult{}, fmt.Errorf("no refreshToken")
 	}
 	h := refreshHeaders(origin, cred)
-	deviceToken, err := wbdevice.Resolve(ctx, ResolveRealm(cred.Realm, cred.Domain), cred.EnterpriseID, cred.DeviceToken)
+	deviceToken, err := wbdevice.Resolve(ctx, ResolveRealm(cred.Realm, cred.Domain), cred.EnterpriseID, cred.UID, cred.DeviceToken)
 	if err != nil {
 		return RefreshResult{}, err
 	}

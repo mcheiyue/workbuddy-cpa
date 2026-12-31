@@ -17,6 +17,15 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --check tools/turing-token/worker.js
+      - run: node --test tools/turing-token/worker.test.js
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python tools/turing-token/bridge_test.py
       - run: go test ./... -shuffle=on -count=1
       - run: CGO_ENABLED=1 go test -race ./...
       - run: go vet ./...

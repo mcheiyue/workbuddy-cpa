@@ -17,10 +17,10 @@ class Upstream(http.server.ThreadingHTTPServer):
 
 
 class UpstreamHandler(http.server.BaseHTTPRequestHandler):
-    seen_secret = None
+    seen_headers = None
 
     def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler API
-        type(self).seen_secret = self.headers.get("X-WorkBuddy-Token-Bridge")
+        type(self).seen_headers = self.headers
         body = b'{"token":"v3:x"}'
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -33,6 +33,26 @@ class UpstreamHandler(http.server.BaseHTTPRequestHandler):
 
 
 class BridgeTest(unittest.TestCase):
+    def test_builds_only_shared_secret_and_account_uid_headers(self):
+        secret = "a" * 64
+        headers = bridge.build_upstream_headers(
+            secret,
+            {
+                "X-WorkBuddy-Account-UID": "account-123",
+                "Authorization": "Bearer should-not-forward",
+                "Cookie": "session=should-not-forward",
+                "X-Other": "should-not-forward",
+            },
+        )
+        self.assertEqual(
+            headers,
+            {
+                "X-WorkBuddy-Token-Bridge": secret,
+                "X-WorkBuddy-Account-UID": "account-123",
+                "Connection": "close",
+            },
+        )
+
     @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "Unix socket is not available on Windows")
     def test_forwards_only_with_shared_secret(self):
         upstream = Upstream(("127.0.0.1", 0), UpstreamHandler)
@@ -54,7 +74,14 @@ class BridgeTest(unittest.TestCase):
                 time.sleep(0.01)
             client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             client.connect(socket_path)
-            client.sendall(b"GET /v1/token HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+            client.sendall(
+                b"GET /v1/token HTTP/1.1\r\n"
+                b"Host: local\r\n"
+                b"X-WorkBuddy-Account-UID: account-123\r\n"
+                b"Authorization: Bearer should-not-forward\r\n"
+                b"Cookie: session=should-not-forward\r\n"
+                b"Connection: close\r\n\r\n"
+            )
             response = b""
             while True:
                 chunk = client.recv(4096)
@@ -68,7 +95,10 @@ class BridgeTest(unittest.TestCase):
         upstream.shutdown()
         upstream.server_close()
         self.assertIn(b"200 OK", response)
-        self.assertEqual(UpstreamHandler.seen_secret, secret)
+        self.assertEqual(UpstreamHandler.seen_headers.get("X-WorkBuddy-Token-Bridge"), secret)
+        self.assertEqual(UpstreamHandler.seen_headers.get("X-WorkBuddy-Account-UID"), "account-123")
+        self.assertIsNone(UpstreamHandler.seen_headers.get("Authorization"))
+        self.assertIsNone(UpstreamHandler.seen_headers.get("Cookie"))
 
 
 if __name__ == "__main__":

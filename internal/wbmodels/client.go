@@ -70,7 +70,7 @@ func fetchConfigWithCredential(ctx context.Context, doer Doer, realm string, cre
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Referer", origin+"/")
 	req.Header.Set("User-Agent", userAgent)
-	deviceToken, err := wbdevice.Resolve(ctx, realm, cred.EnterpriseID, cred.DeviceToken)
+	deviceToken, err := wbdevice.Resolve(ctx, realm, cred.EnterpriseID, cred.UID, cred.DeviceToken)
 	if err != nil {
 		return nil, err
 	}

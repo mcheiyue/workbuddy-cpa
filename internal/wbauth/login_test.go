@@ -7,10 +7,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -530,6 +533,285 @@ func TestPollFatalTokenCodeReturnsError(t *testing.T) {
 	}
 	if result.Pending {
 		t.Fatal("fatal token code must not be pending")
+	}
+}
+
+func TestLoginAttemptTokenIsScopedRetainedWhilePendingAndClearedOnSuccess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket is not available on Windows")
+	}
+
+	workerPath := t.TempDir() + "/token.sock"
+	listener, err := net.Listen("unix", workerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workerMu sync.Mutex
+	var workerUIDs []string
+	workerServer := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uid := r.Header.Get("X-WorkBuddy-Account-UID")
+		workerMu.Lock()
+		workerUIDs = append(workerUIDs, uid)
+		workerMu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]string{"token": "v3:" + uid})
+	})}
+	go func() { _ = workerServer.Serve(listener) }()
+	t.Cleanup(func() { _ = workerServer.Close() })
+	t.Setenv("CODEBUDDY_TURING_TOKEN_SOCKET", workerPath)
+	t.Setenv("CODEBUDDY_TURING_TOKEN_REQUIRED", "1")
+	const upstreamDeviceToken = "upstream-issued-device-token"
+
+	var upstreamMu sync.Mutex
+	stateNumber := 0
+	polls := make(map[string]int)
+	seenTokens := make(map[string][]string)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "/v2/plugin/auth/state") {
+			upstreamMu.Lock()
+			stateNumber++
+			state := "login-state-" + string(rune('0'+stateNumber))
+			seenTokens[state] = append(seenTokens[state], r.Header.Get("X-Device-Token"))
+			upstreamMu.Unlock()
+			_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 0, Data: mustJSON(map[string]string{
+				"state": state, "authUrl": "https://example.com/auth",
+			})})
+			return
+		}
+		state := r.URL.Query().Get("state")
+		upstreamMu.Lock()
+		seenTokens[state] = append(seenTokens[state], r.Header.Get("X-Device-Token"))
+		if strings.Contains(r.URL.Path, "/v2/plugin/auth/token") {
+			polls[state]++
+			poll := polls[state]
+			upstreamMu.Unlock()
+			if state == "login-state-1" && poll == 1 {
+				_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 11217, Msg: "waiting"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 0, Data: mustJSON(map[string]string{
+				"accessToken": "access-" + state,
+				"deviceToken": upstreamDeviceToken,
+			})})
+			return
+		}
+		if strings.Contains(r.URL.Path, "/v2/plugin/login/account") {
+			upstreamMu.Unlock()
+			_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 0, Data: mustJSON(map[string]string{
+				"uid": "uid-" + state,
+			})})
+			return
+		}
+		upstreamMu.Unlock()
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+
+	first, err := Start(context.Background(), upstream.Client(), upstream.URL, OriginCN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Start(context.Background(), upstream.Client(), upstream.URL, OriginCN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstreamMu.Lock()
+	firstToken := seenTokens[first.State][0]
+	secondToken := seenTokens[second.State][0]
+	upstreamMu.Unlock()
+	if firstToken == "" || secondToken == "" || firstToken == secondToken {
+		t.Fatalf("attempt tokens=%q and %q, want two distinct nonempty values", firstToken, secondToken)
+	}
+
+	pending, err := Poll(context.Background(), upstream.Client(), upstream.URL, OriginCN, RealmCN, first.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pending.Pending {
+		t.Fatal("first attempt poll must remain pending")
+	}
+	if _, ok := loginAttemptForState(first.State); !ok {
+		t.Fatal("pending poll must retain the login attempt")
+	}
+	firstPoll, err := Poll(context.Background(), upstream.Client(), upstream.URL, OriginCN, RealmCN, first.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondPoll, err := Poll(context.Background(), upstream.Client(), upstream.URL, OriginCN, RealmCN, second.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, result := range map[string]PollResult{"first": firstPoll, "second": secondPoll} {
+		if result.Credential.DeviceToken != upstreamDeviceToken {
+			t.Fatalf("%s credential device token=%q, want upstream-issued token", name, result.Credential.DeviceToken)
+		}
+		if result.Credential.DeviceToken == firstToken || result.Credential.DeviceToken == secondToken {
+			t.Fatalf("%s credential persisted an attempt token", name)
+		}
+		restored, err := Parse(result.Credential.AuthData("").StorageJSON)
+		if err != nil || restored.DeviceToken != upstreamDeviceToken {
+			t.Fatalf("%s persisted device token=%q err=%v, want upstream-issued token", name, restored.DeviceToken, err)
+		}
+	}
+
+	upstreamMu.Lock()
+	firstSeen := append([]string(nil), seenTokens[first.State]...)
+	secondSeen := append([]string(nil), seenTokens[second.State]...)
+	upstreamMu.Unlock()
+	for state, tokens := range map[string][]string{first.State: firstSeen, second.State: secondSeen} {
+		if len(tokens) < 3 {
+			t.Fatalf("state %q saw %d requests with device token, want start plus token/account", state, len(tokens))
+		}
+		for _, token := range tokens[1:] {
+			if token != tokens[0] {
+				t.Fatalf("state %q used device tokens %q, want one attempt token", state, tokens)
+			}
+		}
+	}
+	if _, ok := loginAttemptForState(first.State); ok {
+		t.Fatal("successful poll must clear the first login attempt")
+	}
+	if _, ok := loginAttemptForState(second.State); ok {
+		t.Fatal("successful poll must clear the second login attempt")
+	}
+	if _, err := Poll(context.Background(), upstream.Client(), upstream.URL, OriginCN, RealmCN, first.State); err == nil {
+		t.Fatal("cleared login attempt must not be reusable")
+	}
+	workerMu.Lock()
+	calls := append([]string(nil), workerUIDs...)
+	workerMu.Unlock()
+	if len(calls) != 4 || !strings.HasPrefix(calls[0], "login-") || !strings.HasPrefix(calls[1], "login-") ||
+		calls[2] != "uid-"+first.State || calls[3] != "uid-"+second.State {
+		t.Fatalf("worker UID calls=%v, want two login attempts followed by per-account UIDs", calls)
+	}
+}
+
+func TestPollMissingAccountUIDFailsClosed(t *testing.T) {
+	t.Setenv("CODEBUDDY_TURING_TOKEN_SOCKET", "")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/v2/plugin/auth/state"):
+			_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 0, Data: mustJSON(map[string]string{
+				"state": "missing-uid-state", "authUrl": "https://example.com/auth",
+			})})
+		case strings.Contains(r.URL.Path, "/v2/plugin/auth/token"):
+			_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 0, Data: mustJSON(map[string]string{
+				"accessToken": "missing-uid-access",
+			})})
+		case strings.Contains(r.URL.Path, "/v2/plugin/login/account"):
+			_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 0, Data: mustJSON(map[string]string{
+				"nickname": "missing uid",
+			})})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	start, err := Start(context.Background(), srv.Client(), srv.URL, OriginCN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer forgetLoginAttempt(start.State)
+	if _, err := Poll(context.Background(), srv.Client(), srv.URL, OriginCN, RealmCN, start.State); err == nil {
+		t.Fatal("missing account UID must fail closed")
+	}
+}
+
+func TestPollPreservesStaticFallbackWithLoginAttempt(t *testing.T) {
+	const staticToken = "configured-static-device-token"
+	t.Setenv("CODEBUDDY_TURING_TOKEN_SOCKET", "")
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", staticToken)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/v2/plugin/auth/state"):
+			_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 0, Data: mustJSON(map[string]string{
+				"state": "static-fallback-state", "authUrl": "https://example.com/auth",
+			})})
+		case strings.Contains(r.URL.Path, "/v2/plugin/auth/token"):
+			_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 0, Data: mustJSON(map[string]string{
+				"accessToken": "static-fallback-access",
+			})})
+		case strings.Contains(r.URL.Path, "/v2/plugin/login/account"):
+			_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 0, Data: mustJSON(map[string]string{
+				"uid": "static-fallback-user",
+			})})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	start, err := Start(context.Background(), srv.Client(), srv.URL, OriginCN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer forgetLoginAttempt(start.State)
+	result, err := Poll(context.Background(), srv.Client(), srv.URL, OriginCN, RealmCN, start.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Credential.DeviceToken != staticToken {
+		t.Fatalf("credential device token=%q, want configured static fallback", result.Credential.DeviceToken)
+	}
+	restored, err := Parse(result.Credential.AuthData("").StorageJSON)
+	if err != nil || restored.DeviceToken != staticToken {
+		t.Fatalf("persisted device token=%q err=%v, want configured static fallback", restored.DeviceToken, err)
+	}
+}
+
+func TestPollTerminalBusinessErrorClearsLoginAttempt(t *testing.T) {
+	t.Setenv("CODEBUDDY_TURING_TOKEN_SOCKET", "")
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", "")
+	for _, tc := range []struct {
+		name     string
+		state    string
+		terminal string
+	}{
+		{name: "token", state: "terminal-token-state", terminal: "token"},
+		{name: "account", state: "terminal-account-state", terminal: "account"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case strings.Contains(r.URL.Path, "/v2/plugin/auth/state"):
+					_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 0, Data: mustJSON(map[string]string{
+						"state": tc.state, "authUrl": "https://example.com/auth",
+					})})
+				case strings.Contains(r.URL.Path, "/v2/plugin/auth/token"):
+					if tc.terminal == "token" {
+						_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 12005, Msg: "terminal token error"})
+						return
+					}
+					_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 0, Data: mustJSON(map[string]string{
+						"accessToken": "terminal-account-access",
+					})})
+				case strings.Contains(r.URL.Path, "/v2/plugin/login/account"):
+					if tc.terminal != "account" {
+						t.Errorf("account endpoint called for %s terminal", tc.terminal)
+					}
+					_ = json.NewEncoder(w).Encode(apiEnvelope{Code: 12005, Msg: "terminal account error"})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			start, err := Start(context.Background(), srv.Client(), srv.URL, OriginCN)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer forgetLoginAttempt(start.State)
+			if _, err := Poll(context.Background(), srv.Client(), srv.URL, OriginCN, RealmCN, start.State); err == nil {
+				t.Fatalf("%s terminal business error must fail", tc.terminal)
+			}
+			if _, ok := loginAttemptForState(start.State); ok {
+				t.Fatalf("%s terminal business error must clear state-to-attempt mapping", tc.terminal)
+			}
+		})
 	}
 }
 
